@@ -43,6 +43,17 @@ What each command is built on:
   output, with the `--fhir` and `--package` options of `check`. It is the default `lsp` feature;
   `--no-default-features` builds without it.
 
+## Package downloads
+
+With `--package name@version`, the CLI checks the local package store first. It downloads
+missing packages from the configured registry, independently of `--server-url`. Set
+`FCM_REGISTRY_URL` to change the primary registry. For a private registry, configure
+`fallbacks = []` in the `[registry]` section of the working directory's `fcm.toml`
+to prevent requests to public fallbacks.
+
+For offline package loading, pass an extracted directory such as `--package ./ig`.
+The CLI reads JSON files from `./ig/package` if present, otherwise from `./ig`.
+
 ## External FHIR server
 
 ```sh
@@ -51,7 +62,7 @@ fml run map.fml input.json --server-url https://example.org/fhir
 
 `--server-url` sets the base URL for `resolve()` and `%server` through the existing
 `HttpServerProvider`. For a relative reference `BodyStructure/abc`, the provider
-reads `GET https://example.org/fhir/BodyStructure/abc`. External requests are disabled
+reads `GET https://example.org/fhir/BodyStructure/abc`. FHIR server requests are disabled
 without this flag. The URL must use HTTP or HTTPS, with no credentials, query or
 fragment. The provider does not currently accept authentication settings.
 
