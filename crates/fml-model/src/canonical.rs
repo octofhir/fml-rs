@@ -3,10 +3,9 @@
 //! The reference FHIRPath parser (`FHIRPathEngine` in org.hl7.fhir.core) does not build an
 //! operator tree. It reads an expression as a flat chain of terms and operators, then groups the
 //! chain by precedence level (`organisePrecedence`): wherever operators of one level are mixed with
-//! others, each run of that level becomes a parenthesised group. A unary `-` or `+` is an empty
-//! term carrying the operator. Writing the chain back gives texts such as
-//! `(code = 'x') and (system = 'y')` or `v = ( - 1)`; this module reproduces them, so a compiled
-//! StructureMap matches the reference compiler's byte for byte.
+//! others, each run of that level becomes a parenthesised group.
+//! Unary signs bind to their operand. A signed operand of a binary operator is parenthesised,
+//! as in `v = (-1)` and `(-a) + b`.
 
 use fml_syntax::ast::{self, AstNode, Expr};
 use fml_syntax::{NodeOrToken, SyntaxKind, SyntaxNode, expression_text, quote_fhirpath_string};
@@ -38,56 +37,31 @@ fn root(expression: &Expr) -> String {
     }
     let mut chain = Chain::default();
     flatten(node, &mut chain);
-    // A unary operator at the start of an expression applies to the whole chain after it.
-    if matches!(chain.terms.first(), Some(Term::Empty)) && !chain.operators.is_empty() {
-        let operator = chain.operators.remove(0);
-        chain.terms.remove(0);
-        return format!(" {operator} {}", organise(chain).render());
-    }
     organise(chain).render()
-}
-
-#[derive(Debug, Clone)]
-enum Term {
-    Text(String),
-    /// The operand-less term of a unary operator.
-    Empty,
-}
-
-impl Term {
-    fn text(&self) -> &str {
-        match self {
-            Term::Text(text) => text,
-            Term::Empty => "",
-        }
-    }
 }
 
 /// Terms joined by operators: `terms.len() == operators.len() + 1`.
 #[derive(Debug, Clone, Default)]
 struct Chain {
-    terms: Vec<Term>,
+    terms: Vec<String>,
     operators: Vec<String>,
 }
 
 impl Chain {
     fn render(&self) -> String {
-        let mut out = self.terms[0].text().to_owned();
+        let mut out = self.terms[0].clone();
         for (operator, term) in self.operators.iter().zip(&self.terms[1..]) {
             out.push(' ');
             out.push_str(operator);
             out.push(' ');
-            out.push_str(term.text());
+            out.push_str(term);
         }
         out
     }
 }
 
 fn is_chain(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::BinaryExpr | SyntaxKind::TypeExpr | SyntaxKind::PrefixExpr
-    )
+    matches!(kind, SyntaxKind::BinaryExpr | SyntaxKind::TypeExpr)
 }
 
 fn flatten(node: &SyntaxNode, chain: &mut Chain) {
@@ -101,22 +75,13 @@ fn flatten(node: &SyntaxNode, chain: &mut Chain) {
             }
             chain.operators.push(operator_text(node));
             match (node.kind(), right) {
-                (SyntaxKind::TypeExpr, Some(type_name)) => {
-                    chain.terms.push(Term::Text(term(&type_name)))
-                }
+                (SyntaxKind::TypeExpr, Some(type_name)) => chain.terms.push(term(&type_name)),
                 (_, Some(right)) => flatten(&right, chain),
-                (_, None) => chain.terms.push(Term::Text(String::new())),
+                (_, None) => chain.terms.push(String::new()),
             }
         }
-        SyntaxKind::PrefixExpr => {
-            chain.terms.push(Term::Empty);
-            chain.operators.push(operator_text(node));
-            match node.children().next() {
-                Some(operand) => flatten(&operand, chain),
-                None => chain.terms.push(Term::Text(String::new())),
-            }
-        }
-        _ => chain.terms.push(Term::Text(term(node))),
+        SyntaxKind::PrefixExpr => chain.terms.push(format!("({})", term(node))),
+        _ => chain.terms.push(term(node)),
     }
 }
 
@@ -162,11 +127,11 @@ fn organise(mut chain: Chain) -> Chain {
     chain
 }
 
-fn close_run(run: Chain) -> Term {
+fn close_run(run: Chain) -> String {
     if run.operators.is_empty() {
         run.terms.into_iter().next().expect("a run has a term")
     } else {
-        Term::Text(format!("({})", run.render()))
+        format!("({})", run.render())
     }
 }
 
@@ -174,6 +139,10 @@ fn close_run(run: Chain) -> Term {
 fn term(node: &SyntaxNode) -> String {
     let expr = |node: &SyntaxNode| Expr::cast(node.clone());
     match node.kind() {
+        SyntaxKind::PrefixExpr => {
+            let operand = node.children().next().map(|n| term(&n)).unwrap_or_default();
+            format!("{}{operand}", operator_text(node))
+        }
         SyntaxKind::ParenExpr => match node.children().find_map(Expr::cast) {
             Some(inner) => format!("({})", root(&inner)),
             None => "()".to_owned(),
@@ -292,10 +261,16 @@ mod tests {
     }
 
     #[test]
-    fn unary_operators_are_empty_terms() {
-        assert_eq!(canon("v = (-1)"), "v = ( - 1)");
-        assert_eq!(canon("v = -1"), "v = ( - 1)");
-        assert_eq!(canon("-a + b"), " - a + b");
+    fn unary_signs_bind_to_their_operand() {
+        assert_eq!(canon("-1"), "-1");
+        assert_eq!(canon("-(a + b)"), "-(a + b)");
+        assert_eq!(canon("-a.b"), "-a.b");
+        assert_eq!(canon("v = ( - 1)"), "v = (-1)");
+        assert_eq!(canon("v = -1"), "v = (-1)");
+        assert_eq!(canon("-a + b"), "(-a) + b");
+        assert_eq!(canon("a - -b"), "a - (-b)");
+        assert_eq!(canon("1 * -2"), "1 * (-2)");
+        assert_eq!(canon("a = -1 and a < +2"), "(a = (-1)) and (a < (+2))");
     }
 
     #[test]
