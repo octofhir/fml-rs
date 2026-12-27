@@ -844,7 +844,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
         if templates.is_empty() {
             return true;
         }
-        run.tree.children(node, "templateId").into_iter().any(|id| {
+        run.tree.children(node, "templateId").iter().any(|&id| {
             let text = |name: &str| {
                 run.tree
                     .children(id, name)
@@ -1247,14 +1247,15 @@ impl<'a, X: Expressions> Engine<'a, X> {
             SOURCE_ELEMENT_EXTENSION,
         );
         let mut items = match elements.next() {
-            Some(first) => run.tree.children(context, first),
+            Some(first) => run.tree.children(context, first).into_owned(),
             None => vec![context],
         };
         for element in elements {
-            items = items
-                .iter()
-                .flat_map(|&item| run.tree.children(item, element))
-                .collect();
+            let mut next = Vec::new();
+            for item in items {
+                next.extend_from_slice(&run.tree.children(item, element));
+            }
+            items = next;
         }
         check_cardinality(rule, source, items.len())?;
         // The type filter selects the exact type; the default stands in when nothing is left.
@@ -1974,13 +1975,13 @@ impl<'a, X: Expressions> Engine<'a, X> {
         }
         let codings = run.tree.children(node, "coding");
         let codings = if codings.is_empty() {
-            vec![node]
+            std::slice::from_ref(&node)
         } else {
-            codings
+            &codings
         };
         codings
-            .into_iter()
-            .filter_map(|coding| Some((text(coding, "system"), text(coding, "code")?)))
+            .iter()
+            .filter_map(|&coding| Some((text(coding, "system"), text(coding, "code")?)))
             .collect()
     }
 

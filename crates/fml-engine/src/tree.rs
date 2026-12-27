@@ -6,6 +6,7 @@
 //! `valueReference`), repeating elements, and default groups chosen by type.
 
 use fml_check::{Lookup, Type, Types};
+use std::borrow::Cow;
 
 /// The property of a value in JSON that names its type, for elements of logical models whose
 /// values say their type (`xsi:type` in XML).
@@ -406,14 +407,20 @@ impl Tree {
 
     /// The children named `name`. A choice is found by its name (`value`) or by the name with
     /// the type (`valueString`). A primitive's `value` is the primitive itself.
-    pub fn children(&self, id: NodeId, name: &str) -> Vec<NodeId> {
+    pub fn children(&self, id: NodeId, name: &str) -> Cow<'_, [NodeId]> {
         if name == "value" && self.is_primitive(id) {
-            return vec![id];
+            return Cow::Owned(vec![id]);
         }
-        let mut out = Vec::new();
+        // An exact name usually matches a single stored slice. Combining
+        // multiple properties or selecting typed choices may require ownership.
+        let mut out: Cow<'_, [NodeId]> = Cow::Borrowed(&[]);
         for property in self.properties(id) {
             if property.name == name {
-                out.extend_from_slice(&property.values);
+                if out.is_empty() {
+                    out = Cow::Borrowed(&property.values);
+                } else {
+                    out.to_mut().extend_from_slice(&property.values);
+                }
             } else if property.choice && name.starts_with(&property.name) {
                 for &value in property.values.iter() {
                     let suffix = &name[property.name.len()..];
@@ -421,7 +428,7 @@ impl Tree {
                         .fhir_type(value)
                         .is_some_and(|t| capitalize(&t) == suffix)
                     {
-                        out.push(value);
+                        out.to_mut().push(value);
                     }
                 }
             }
@@ -840,6 +847,35 @@ pub(crate) fn capitalize(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exact_children_borrow_the_original_order_and_choices_keep_their_type() {
+        let mut tree = Tree::default();
+        let types = Types::new(&fml_check::NoDefinitions);
+        let root = tree.load(&json!({"given":["Jane", "Q"]}), Type::Unknown, &types);
+        let ids = tree.children(root, "given");
+        assert!(matches!(ids, Cow::Borrowed(_)));
+        assert_eq!(ids.len(), 2);
+        assert_eq!(tree.text(ids[0]).as_deref(), Some("Jane"));
+        assert_eq!(tree.text(ids[1]).as_deref(), Some("Q"));
+        assert_eq!(tree.children(ids[1], "value").as_ref(), &[ids[1]]);
+        assert!(tree.children(root, "missing").is_empty());
+
+        let choice = tree.create(Type::Unknown, None);
+        let value = tree.primitive(json!("test"), Type::Unknown, Some("string".into()));
+        tree.properties_mut(choice).push(Property {
+            name: "value".into(),
+            choice: true,
+            typed: false,
+            declared: Type::Unknown,
+            many: false,
+            index: None,
+            values: Children::One(value),
+        });
+        assert_eq!(tree.children(choice, "value").as_ref(), &[value]);
+        assert_eq!(tree.children(choice, "valueString").as_ref(), &[value]);
+        assert!(tree.children(choice, "valueBoolean").is_empty());
+    }
 
     #[test]
     fn assignment_copies_descendants_without_an_unused_root() {
