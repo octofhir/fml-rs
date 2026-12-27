@@ -1,5 +1,5 @@
 //! Batch transforms using a host predicate or the embedded R4 FHIRPath evaluator.
-//! Pass a count followed by host, full or vars. See the crate README for measurement details.
+//! Pass a count followed by host, predicate, full or vars. See the crate README for measurement details.
 use fml_check::{CoreDefinitions, Release};
 use fml_engine::{Engine, Expressions, Item};
 use serde_json::json;
@@ -53,6 +53,14 @@ group Main(source src : Patient, target tgt : Patient) {
 }
 "#;
 
+fn official(expr: &str, focus: Option<&Item>) -> Result<bool, String> {
+    if expr.trim() != "use = 'official'" {
+        return Err(format!("unsupported expression: {expr}"));
+    }
+    let name = focus.ok_or("missing name")?;
+    Ok(name.json["use"] == "official")
+}
+
 struct Host;
 impl Expressions for Host {
     async fn evaluate(
@@ -61,14 +69,32 @@ impl Expressions for Host {
         focus: Option<&Item>,
         _: &[(String, Item)],
     ) -> Result<Vec<Item>, String> {
-        if expr.trim() != "use = 'official'" {
-            return Err(format!("unsupported expression: {expr}"));
-        }
-        let name = focus.ok_or("missing name")?;
         Ok(vec![Item {
-            json: json!(name.json["use"] == "official"),
+            json: json!(official(expr, focus)?),
             type_name: Some("boolean".into()),
         }])
+    }
+}
+
+// A host can answer conditions directly and still return items for value expressions.
+struct PredicateHost;
+impl Expressions for PredicateHost {
+    async fn evaluate(
+        &self,
+        expr: &str,
+        focus: Option<&Item>,
+        variables: &[(String, Item)],
+    ) -> Result<Vec<Item>, String> {
+        Host.evaluate(expr, focus, variables).await
+    }
+
+    async fn evaluate_predicate(
+        &self,
+        expr: &str,
+        focus: Option<Item>,
+        _: Vec<(String, Item)>,
+    ) -> Result<bool, String> {
+        official(expr, focus.as_ref())
     }
 }
 
@@ -82,6 +108,7 @@ async fn main() {
     let mode = std::env::args().nth(2).unwrap_or_else(|| "host".into());
     match mode.as_str() {
         "host" => measure(count, Host, MAP).await,
+        "predicate" => measure(count, PredicateHost, MAP).await,
         #[cfg(feature = "fhirpath")]
         "full" | "vars" => {
             let provider = fml_engine::FhirPathExpressions::new(Release::R4)
@@ -94,7 +121,7 @@ async fn main() {
             };
             measure(count, provider, &map).await;
         }
-        _ => panic!("use host, or enable --features fhirpath for full and vars"),
+        _ => panic!("use host or predicate, or enable --features fhirpath for full and vars"),
     }
 }
 

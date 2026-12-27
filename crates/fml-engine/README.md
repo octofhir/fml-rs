@@ -186,12 +186,20 @@ different groups.
 
 The [batch example](examples/batch.rs) alternates two synthetic Patients and
 checks every result, including primitive metadata and the absence of a filtered
-name. The default host handles one predicate. The `full` and `vars` cases use
+name. Compare `host` and `predicate` with the same map and records. Both
+check whether a name is official. The second host implements
+`Expressions::evaluate_predicate` (available in this checkout) so `where`
+and `check` can receive a boolean directly. Existing hosts can keep
+implementing only `evaluate`. The default treats an empty result or a
+single JSON `false` as false. It propagates evaluation errors.
+
+The `full` and `vars` cases use
 the embedded R4 model and FHIRPath. The latter references both a HumanName
 and its parent Patient. Run from the workspace root.
 
 ```sh
 cargo run --release -p fml-engine --no-default-features --example batch -- 40000 host
+cargo run --release -p fml-engine --no-default-features --example batch -- 40000 predicate
 cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 full
 cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 vars
 ```
