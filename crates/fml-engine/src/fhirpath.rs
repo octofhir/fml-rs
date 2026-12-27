@@ -124,11 +124,41 @@ impl Expressions for FhirPathExpressions {
         let values = self
             .evaluate_collection(expression, focus, variables)
             .await?;
-        Ok(match values.len() {
-            0 => false,
-            1 => values.first().is_some_and(|value| !is_json_false(value)),
-            _ => true,
-        })
+        Ok(condition(&values))
+    }
+
+    async fn evaluate_predicate_at(
+        &self,
+        expression: &str,
+        index: usize,
+        mut variables: Vec<(String, Item)>,
+    ) -> Result<bool, String> {
+        if index >= variables.len() {
+            return Err("missing focus variable".into());
+        }
+        let (name, item) = variables.remove(index);
+        let input = self.collection(item).await?;
+        let values = self
+            .run_collection(expression, input, Some(name), variables)
+            .await?;
+        Ok(condition(&values))
+    }
+}
+
+fn condition(values: &Collection) -> bool {
+    match values.len() {
+        0 => false,
+        1 => values.first().is_some_and(|value| !is_json_false(value)),
+        _ => true,
+    }
+}
+
+fn variable_value(values: Collection) -> FhirPathValue {
+    let mut values = values.into_vec();
+    if values.len() == 1 {
+        values.remove(0)
+    } else {
+        FhirPathValue::collection(values)
     }
 }
 
@@ -143,6 +173,18 @@ impl FhirPathExpressions {
             Some(item) => self.collection(item).await?,
             None => Collection::empty(),
         };
+        self.run_collection(expression, input, None, variables)
+            .await
+    }
+
+    async fn run_collection(
+        &self,
+        expression: &str,
+        input: Collection,
+        alias: Option<String>,
+        variables: Vec<(String, Item)>,
+    ) -> Result<Collection, String> {
+        let binding = alias.map(|name| (name, variable_value(input.clone())));
         let context = EvaluationContext::new_with_server(
             input,
             self.provider.clone(),
@@ -151,14 +193,11 @@ impl FhirPathExpressions {
             None,
             self.server.clone(),
         );
-        for (name, item) in variables {
-            let mut values = self.collection(item).await?.into_vec();
-            let value = if values.len() == 1 {
-                values.remove(0)
-            } else {
-                FhirPathValue::collection(values)
-            };
+        if let Some((name, value)) = binding {
             context.set_variable(name, value);
+        }
+        for (name, item) in variables {
+            context.set_variable(name, variable_value(self.collection(item).await?));
         }
         let result = self
             .engine

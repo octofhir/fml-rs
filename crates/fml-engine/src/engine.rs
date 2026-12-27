@@ -329,9 +329,14 @@ struct ExpressionFocus<'a> {
     alias: Option<&'a str>,
 }
 
+enum PreparedFocus {
+    Independent(Option<Item>),
+    Variable(usize),
+}
+
 struct ExpressionInputs<'a> {
     bound: std::borrow::Cow<'a, str>,
-    focus: Option<Item>,
+    focus: PreparedFocus,
     variables: Vec<(String, Item)>,
 }
 
@@ -2125,9 +2130,13 @@ impl<'a, X: Expressions> Engine<'a, X> {
         // The plan already deduplicates names. Resolve them against this scope, including
         // shadowing, without building a second set of owned strings for every candidate.
         let mut variables = Vec::new();
+        let mut alias = None;
         for name in &plan.names {
             let local = focus.filter(|f| f.alias == Some(name.as_str()));
             if let Some(node) = local.map(|f| f.node).or_else(|| vars.value(name)) {
+                if local.is_some() {
+                    alias = Some(variables.len());
+                }
                 variables.push((name.clone(), self.item(run, node)));
             }
         }
@@ -2144,7 +2153,10 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
         }
         let bound = plan.bind(expression, |name| variables.iter().any(|(n, _)| n == name));
-        let focus = focus.map(|f| self.item(run, f.node));
+        let focus = match alias {
+            Some(index) => PreparedFocus::Variable(index),
+            None => PreparedFocus::Independent(focus.map(|f| self.item(run, f.node))),
+        };
         Ok(ExpressionInputs {
             bound,
             focus,
@@ -2167,6 +2179,10 @@ impl<'a, X: Expressions> Engine<'a, X> {
         } = self
             .expression_inputs(run, group, expression, focus, vars)
             .await?;
+        let focus = match focus {
+            PreparedFocus::Independent(item) => item,
+            PreparedFocus::Variable(index) => Some(variables[index].1.clone()),
+        };
         let results = self
             .expressions
             .evaluate_owned(&bound, focus, variables)
@@ -2205,10 +2221,19 @@ impl<'a, X: Expressions> Engine<'a, X> {
         } = self
             .expression_inputs(run, group, expression, focus, vars)
             .await?;
-        self.expressions
-            .evaluate_predicate(&bound, focus, variables)
-            .await
-            .map_err(|e| Error::new(format!("`{expression}`: {e}")))
+        match focus {
+            PreparedFocus::Independent(item) => {
+                self.expressions
+                    .evaluate_predicate(&bound, item, variables)
+                    .await
+            }
+            PreparedFocus::Variable(index) => {
+                self.expressions
+                    .evaluate_predicate_at(&bound, index, variables)
+                    .await
+            }
+        }
+        .map_err(|e| Error::new(format!("`{expression}`: {e}")))
     }
 
     /// A node for FHIRPath. A backbone element is named by its path (`QuestionnaireResponse.item`),

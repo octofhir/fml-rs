@@ -433,3 +433,24 @@ async fn filters_keep_order_and_bind_each_alias_for_check_and_log() {
         .unwrap();
     assert!(error.to_string().contains("check"), "{error}");
 }
+
+#[tokio::test]
+async fn a_condition_can_mix_focus_alias_and_outer_variables() {
+    let body = r#"group Main(source src : Patient, target tgt : Patient) {
+  src.name as n where (src.id.exists() and family = n.family and n.use = 'official')
+    check (family = %n.family) -> tgt.name = n "official";
+}
+"#;
+    let source = json!({
+        "resourceType": "Patient", "id": "p1",
+        "name": [
+            {"family": "First", "use": "official"},
+            {"family": "Skip", "use": "usual"},
+            {"family": "Last", "use": "official"}
+        ]
+    });
+    assert_eq!(
+        run(body, source.clone()).await.unwrap()["name"],
+        json!([source["name"][0], source["name"][2]])
+    );
+}

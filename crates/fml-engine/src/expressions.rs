@@ -57,6 +57,21 @@ pub trait Expressions {
             })
         }
     }
+
+    /// Evaluate a condition whose focus is also bound as `variables[index]`.
+    /// Hosts can reuse the typed variable instead of converting the same item twice.
+    fn evaluate_predicate_at(
+        &self,
+        expression: &str,
+        index: usize,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<bool, String>> {
+        async move {
+            let (_, focus) = variables.get(index).ok_or("missing focus variable")?;
+            self.evaluate_predicate(expression, Some(focus.clone()), variables)
+                .await
+        }
+    }
 }
 
 /// A shared evaluator: one FHIRPath engine for many transforms.
@@ -86,6 +101,15 @@ impl<T: Expressions> Expressions for &T {
         variables: Vec<(String, Item)>,
     ) -> impl Future<Output = Result<bool, String>> {
         (**self).evaluate_predicate(expression, focus, variables)
+    }
+
+    fn evaluate_predicate_at(
+        &self,
+        expression: &str,
+        index: usize,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<bool, String>> {
+        (**self).evaluate_predicate_at(expression, index, variables)
     }
 }
 
@@ -201,6 +225,35 @@ fn is_path_start(name: &SyntaxNode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn borrowed_hosts_see_the_alias_as_both_focus_and_variable() {
+        struct Host;
+        impl Expressions for Host {
+            async fn evaluate(
+                &self,
+                _: &str,
+                focus: Option<&Item>,
+                variables: &[(String, Item)],
+            ) -> Result<Vec<Item>, String> {
+                assert_eq!(variables[0].0, "src");
+                assert_eq!(variables[1].0, "n");
+                assert_eq!(focus, Some(&variables[1].1));
+                Ok(vec![variables[1].1.clone()])
+            }
+        }
+        let item = |b| Item {
+            json: Value::Bool(b),
+            type_name: Some("boolean".into()),
+        };
+        let vars = vec![("src".into(), item(true)), ("n".into(), item(false))];
+        assert!(
+            !Expressions::evaluate_predicate_at(&&Host, "%n", 1, vars)
+                .await
+                .unwrap()
+        );
+        assert!(Host.evaluate_predicate_at("%n", 0, vec![]).await.is_err());
+    }
 
     #[tokio::test]
     async fn borrowed_hosts_keep_mapping_predicate_semantics() {
