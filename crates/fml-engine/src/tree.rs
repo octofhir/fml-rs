@@ -94,8 +94,9 @@ impl std::ops::Deref for Children {
 }
 
 /// An element of a node, as the definitions describe it.
-struct Slot {
-    name: String,
+/// Writes borrow the field name until a new property needs to own it.
+struct Slot<N = String> {
+    name: N,
     choice: bool,
     typed: bool,
     many: bool,
@@ -468,11 +469,16 @@ impl Tree {
     // ---- Writing ----------------------------------------------------------------------------
 
     /// The element `name` of `id`, as the definitions describe it.
-    fn slot(&self, id: NodeId, name: &str, types: &Types<'_>) -> Result<Slot, String> {
+    fn slot<'n>(
+        &self,
+        id: NodeId,
+        name: &'n str,
+        types: &Types<'_>,
+    ) -> Result<Slot<&'n str>, String> {
         let ty = self.ty(id);
         match types.lookup(ty, name) {
             Lookup::Found(found) => Ok(Slot {
-                name: name.to_owned(),
+                name,
                 choice: !found.element.choices.is_empty(),
                 typed: found.element.is_polymorphic(),
                 many: found.element.array,
@@ -485,7 +491,7 @@ impl Tree {
                 // repeats.
                 let existing = self.properties(id).iter().find(|p| p.name == name);
                 Ok(Slot {
-                    name: name.to_owned(),
+                    name,
                     choice: false,
                     typed: false,
                     many: existing.is_some_and(|p| p.many),
@@ -562,13 +568,13 @@ impl Tree {
         Ok(())
     }
 
-    fn attach(&mut self, id: NodeId, slot: Slot, child: NodeId) {
+    fn attach(&mut self, id: NodeId, slot: Slot<&str>, child: NodeId) {
         let properties = self.properties_mut(id);
         match properties.iter_mut().find(|p| p.name == slot.name) {
             Some(property) => property.values.push(child),
             None => properties.push(Property {
                 declared: slot.ty,
-                name: slot.name,
+                name: slot.name.to_owned(),
                 choice: slot.choice,
                 typed: slot.typed,
                 many: slot.many,
