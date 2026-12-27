@@ -564,8 +564,7 @@ impl Tree {
 
     /// Copies the content of `from` into `to`, as when a value is assigned to an existing target.
     pub fn assign(&mut self, to: NodeId, from: NodeId) {
-        let copy = self.deep_copy(from);
-        let node = self.nodes[copy.0].clone();
+        let node = self.copy_node(from);
         let target = &mut self.nodes[to.0];
         target.data = node.data;
         if matches!(target.ty, Type::Unknown) {
@@ -576,6 +575,13 @@ impl Tree {
 
     /// A copy of the subtree at `id`.
     pub fn deep_copy(&mut self, id: NodeId) -> NodeId {
+        let node = self.copy_node(id);
+        self.push(node)
+    }
+
+    // An assignment already has a destination, so only the descendants
+    // need new IDs in the tree.
+    fn copy_node(&mut self, id: NodeId) -> Node {
         let mut node = self.nodes[id.0].clone();
         let properties = match &mut node.data {
             Data::Primitive(_, properties) | Data::Complex(properties) => properties,
@@ -585,7 +591,7 @@ impl Tree {
                 *child = self.deep_copy(*child);
             }
         }
-        self.push(node)
+        node
     }
 
     /// Sets a primitive child, such as a resource's `id`.
@@ -827,5 +833,34 @@ pub(crate) fn capitalize(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn assignment_copies_descendants_without_an_unused_root() {
+        let mut tree = Tree::default();
+        let types = Types::new(&fml_check::NoDefinitions);
+        let original = json!({"family":"Doe","given":["Jane","J"]});
+        let source = tree.load(&original, Type::Unknown, &types);
+        let dest = tree.create(Type::Unknown, None);
+        let before = tree.len();
+        tree.assign(dest, source);
+        assert_eq!(tree.len() - before, tree.reachable(source).len() - 1);
+        assert_eq!(tree.to_json(dest), original);
+        assert!(tree.reachable(dest).is_disjoint(&tree.reachable(source)));
+        let replacement = tree.primitive(json!("New"), Type::Unknown, None);
+        let family = tree.children(dest, "family")[0];
+        let before = tree.len();
+        tree.assign(family, replacement);
+        assert_eq!(tree.len(), before);
+        assert_eq!(tree.to_json(dest)["family"], "New");
+        assert_eq!(tree.to_json(source), original);
+        tree.assign(dest, dest);
+        assert_eq!(tree.to_json(dest)["given"], original["given"]);
     }
 }
