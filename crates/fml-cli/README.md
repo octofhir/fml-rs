@@ -46,7 +46,16 @@ What each command is built on:
 
 ## Test mappings
 
-Run a checked-in set of synthetic examples locally or in CI.
+From the extracted archive, try the bundled synthetic fixtures offline.
+On Windows, replace `./fml` with `.\fml.exe` in PowerShell.
+
+```sh
+./fml test examples/tests
+./fml test examples/official-names --fhir r4
+./fml test examples/tests/tests.json --format junit > report.xml
+```
+
+With an installed `fml` and a source checkout, run these commands from the repository root.
 
 ```sh
 fml test crates/fml-cli/examples/tests

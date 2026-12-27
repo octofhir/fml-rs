@@ -136,7 +136,7 @@ jobs:
             echo "cargo install fml-cli --version ${{ needs.version.outputs.next }}"
             echo '```'
             echo
-            echo "Or download a binary below. Crates: fml-syntax, fml-model, fml-check, fml-engine, fml-lsp, fml-cli."
+            echo "Or download a binary below. Crates: fml-syntax, fml-xml, fml-model, fml-check, fml-engine, fml-lsp, fml-cli."
           } > notes.md
       - uses: actions/download-artifact@v4
         with:

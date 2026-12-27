@@ -55,19 +55,28 @@ jobs:
         run: scripts/set-version.sh "${{ inputs.version }}"
       - name: Build
         run: cargo build --release --locked --package fml-cli --target ${{ matrix.target }}
+      - name: Stage CLI and offline examples
+        shell: bash
+        run: |
+          dest="dist/${{ matrix.name }}"
+          binary=fml
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=fml.exe; fi
+          mkdir -p "$dest"
+          cp "target/${{ matrix.target }}/release/$binary" crates/fml-cli/README.md LICENSE-MIT LICENSE-APACHE "$dest/"
+          cp -R crates/fml-cli/examples "$dest/"
+          cd "$dest"
+          # An Intel macOS build can be cross-compiled on an ARM runner.
+          if [[ "$RUNNER_OS" != macOS || "$RUNNER_ARCH" != ARM64 || "${{ matrix.target }}" != x86_64-apple-darwin ]]; then
+            "./$binary" test examples/tests
+            "./$binary" test examples/official-names --fhir r4
+          fi
       - name: Archive (Unix)
         if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist/${{ matrix.name }}
-          cp target/${{ matrix.target }}/release/fml README.md LICENSE-MIT LICENSE-APACHE dist/${{ matrix.name }}/
-          tar -C dist -czf dist/${{ matrix.name }}.tar.gz ${{ matrix.name }}
+        run: tar -C dist -czf dist/${{ matrix.name }}.tar.gz ${{ matrix.name }}
       - name: Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist/${{ matrix.name }} | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/fml.exe, README.md, LICENSE-MIT, LICENSE-APACHE dist/${{ matrix.name }}/
-          Compress-Archive -Path dist/${{ matrix.name }} -DestinationPath dist/${{ matrix.name }}.zip
+        run: Compress-Archive -Path dist/${{ matrix.name }} -DestinationPath dist/${{ matrix.name }}.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
