@@ -126,9 +126,7 @@ impl Expressions for FhirPathExpressions {
             .await?;
         Ok(match values.len() {
             0 => false,
-            1 => values
-                .first()
-                .is_some_and(|value| value.to_json_value() != serde_json::Value::Bool(false)),
+            1 => values.first().is_some_and(|value| !is_json_false(value)),
             _ => true,
         })
     }
@@ -171,6 +169,19 @@ impl FhirPathExpressions {
     }
 }
 
+// Only a JSON boolean false fails a singleton condition. Inspect shared
+// nodes directly rather than serializing an entire resource for the check.
+fn is_json_false(mut value: &FhirPathValue) -> bool {
+    loop {
+        match value {
+            FhirPathValue::Boolean(b, ..) => return !*b,
+            FhirPathValue::Resource(node, ..) => return node.as_bool() == Some(false),
+            FhirPathValue::Collection(values) if values.len() == 1 => value = &values[0],
+            _ => return false,
+        }
+    }
+}
+
 fn item(value: FhirPathValue) -> Item {
     let info = value.type_info();
     let type_name = if info.namespace.as_deref() == Some("System") {
@@ -192,5 +203,30 @@ fn item(value: FhirPathValue) -> Item {
     Item {
         json: value.to_json_value(),
         type_name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn singleton_conditions_match_json_without_copying_the_result() {
+        let no = FhirPathValue::boolean(false);
+        for value in [
+            no.clone(),
+            FhirPathValue::boolean(true),
+            FhirPathValue::Empty,
+            FhirPathValue::integer(0),
+            FhirPathValue::string("false"),
+            FhirPathValue::resource(json!(false)),
+            FhirPathValue::resource(json!({"active":false})),
+            FhirPathValue::Collection(Collection::empty()),
+            FhirPathValue::Collection(Collection::single(no.clone())),
+            FhirPathValue::Collection(Collection::from_values(vec![no.clone(), no])),
+        ] {
+            assert_eq!(is_json_false(&value), value.to_json_value() == json!(false));
+        }
     }
 }
