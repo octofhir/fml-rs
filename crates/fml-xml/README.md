@@ -30,9 +30,11 @@ let written = fml_xml::write(&document.json, &model, &document.root_type)?;
 assert!(fml_xml::compare(xml, &written.xml)?.is_empty());
 ```
 
+From a source checkout, run `FML_XML_CORPUS=<folder> cargo test -p fml-xml --test cda` to check a folder of XML documents.
+The packaged crate omits the integration test and its fixtures.
+
 On the HL7 C-CDA examples (446 files) and CDA examples, every document that is well-formed reads,
 writes and reads again to the same JSON, with no difference the reader did not report.
-`FML_XML_CORPUS=<folder> cargo test -p fml-xml` runs that check over any folder of XML.
 
 The tests use the StructureDefinitions of `hl7.cda.uv.core` 2.0.3-sd (CC0-1.0, HL7 International)
 trimmed to what the crate reads (`tests/data`).

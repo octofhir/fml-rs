@@ -11,7 +11,8 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-exclude = ["tests/data"]
+# The CDA integration test depends on workspace-only fixtures.
+exclude = ["tests/data", "tests/cda.rs"]
 
 [features]
 default = []

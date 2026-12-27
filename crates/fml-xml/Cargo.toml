@@ -11,7 +11,8 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["fhir", "fml", "xml", "cda", "logical-model"]
 categories = ["parser-implementations", "encoding"]
-exclude = ["tests/data"]
+# The CDA integration test depends on workspace-only fixtures.
+exclude = ["tests/data", "tests/cda.rs"]
 
 [dependencies]
 roxmltree = "0.21"
