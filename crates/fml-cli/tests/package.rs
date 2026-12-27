@@ -68,6 +68,9 @@ fn serve(listener: TcpListener) {
             }
             Err(error) => panic!("{error}"),
         };
+        // Accepted sockets can inherit nonblocking mode on macOS. A client
+        // may connect before sending the first line of the HTTP request.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
