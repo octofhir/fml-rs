@@ -1,5 +1,6 @@
 //! Run JSON fixtures in manifest order with the same map engine as `fml run`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 use fml_check::Release;
-use fml_engine::{Expressions, Item, SequentialIds};
+use fml_engine::{Engine, Expressions, FhirPathExpressions, IdGenerator, Item, SequentialIds};
 use fml_model::StructureMap;
 use serde::Deserialize;
 use serde_json::Value;
@@ -94,11 +95,14 @@ pub(super) fn run(options: Options) -> Result<ExitCode> {
         &mut Sources::default(),
     )?;
     let mut compiled = HashMap::new();
+    let ids = CaseIds::default();
+    let engine = env.engine().with_ids(&ids);
     let results: Vec<_> = manifest
         .tests
         .iter()
         .map(|case| {
-            let failure = check(&env, root, case, &mut compiled)
+            ids.0.replace(SequentialIds::new());
+            let failure = check(&env, &engine, root, case, &mut compiled)
                 .err()
                 .map(|e| e.to_string());
             (case.name.as_str(), failure)
@@ -140,8 +144,20 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+// Cases run sequentially. Reset only UUID state between them so the engine
+// can keep imported groups, expression plans and translation indexes.
+#[derive(Default)]
+struct CaseIds(RefCell<SequentialIds>);
+
+impl IdGenerator for CaseIds {
+    fn uuid(&self) -> String {
+        self.0.borrow().uuid()
+    }
+}
+
 fn check(
     env: &Environment,
+    engine: &Engine<'_, FhirPathExpressions>,
     root: &Path,
     case: &Case,
     compiled: &mut HashMap<PathBuf, Result<Arc<StructureMap>>>,
@@ -159,10 +175,7 @@ fn check(
     let input = env
         .read_input(map, &root.join(&case.input))
         .map_err(|err| format!("{}: {err}", case.input.display()))?;
-    let ids = SequentialIds::new();
-    let transformed = env
-        .runtime
-        .block_on(env.engine().with_ids(&ids).transform_shared(map, &input))?;
+    let transformed = env.runtime.block_on(engine.transform_shared(map, &input))?;
     let actual = output_json(transformed.target, transformed.produced, case.bundle);
     if let Some(expected) = expected
         && expected != actual
