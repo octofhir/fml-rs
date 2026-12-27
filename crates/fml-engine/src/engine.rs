@@ -298,13 +298,6 @@ impl Vars {
         self.get(Mode::Input, name)
             .or_else(|| self.get(Mode::Output, name))
     }
-
-    fn names(&self) -> impl Iterator<Item = &str> {
-        self.entries
-            .iter()
-            .filter(|(mode, _, _)| *mode != Mode::Shared)
-            .map(|(_, name, _)| name.as_ref())
-    }
 }
 
 /// A group looked up by name.
@@ -2106,31 +2099,27 @@ impl<'a, X: Expressions> Engine<'a, X> {
         // Only the variables the expression names: serializing every variable in scope for
         // every expression would copy the whole input each time.
         let plan = self.expression_plan(expression);
-        let referenced = &plan.names;
-        let mut names: HashSet<String> = vars
-            .names()
-            .filter(|name| referenced.contains(*name))
-            .map(str::to_owned)
-            .collect();
+        // The plan already deduplicates names. Resolve them against this scope, including
+        // shadowing, without building a second set of owned strings for every candidate.
         let mut variables = Vec::new();
-        for name in &names {
+        for name in &plan.names {
             if let Some(node) = vars.value(name) {
                 variables.push((name.clone(), self.item(run, node)));
             }
         }
         for constant in &group.map.constants {
-            if names.contains(&constant.name) || expression == constant.value {
+            if !plan.names.contains(&constant.name)
+                || expression == constant.value
+                || variables.iter().any(|(name, _)| name == &constant.name)
+            {
                 continue;
             }
-            if referenced.contains(&constant.name) {
-                let values = self.constant(run, group, &constant.name).await?;
-                if let [value] = values.as_slice() {
-                    variables.push((constant.name.clone(), self.item(run, *value)));
-                    names.insert(constant.name.clone());
-                }
+            let values = self.constant(run, group, &constant.name).await?;
+            if let [value] = values.as_slice() {
+                variables.push((constant.name.clone(), self.item(run, *value)));
             }
         }
-        let bound = plan.bind(expression, &names);
+        let bound = plan.bind(expression, |name| variables.iter().any(|(n, _)| n == name));
         let focus = focus.map(|node| self.item(run, node));
         self.expressions
             .evaluate_owned(&bound, focus, variables)

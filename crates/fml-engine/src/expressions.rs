@@ -84,7 +84,7 @@ impl Expressions for NoExpressions {
 /// so `item.answer` with a variable `item` becomes `%item.answer`.
 pub fn bind_variables(expression: &str, variables: &HashSet<String>) -> String {
     ExpressionPlan::parse(expression)
-        .bind(expression, variables)
+        .bind(expression, |name| variables.contains(name))
         .into_owned()
 }
 
@@ -139,12 +139,12 @@ impl ExpressionPlan {
     pub(crate) fn bind<'e>(
         &self,
         expression: &'e str,
-        variables: &HashSet<String>,
+        is_bound: impl Fn(&str) -> bool,
     ) -> Cow<'e, str> {
         let mut out = String::new();
         let mut last = 0;
         for range in &self.bare {
-            if variables.contains(&expression[range.clone()]) {
+            if is_bound(&expression[range.clone()]) {
                 if out.is_empty() {
                     out.reserve(expression.len() + self.bare.len());
                 }
@@ -207,13 +207,13 @@ mod tests {
         let text = "a = 'Иван' and b = a and %a = b.a";
         let plan = ExpressionPlan::parse(text);
         assert_eq!(
-            plan.bind(text, &HashSet::from(["a".into()])),
+            plan.bind(text, |name| name == "a"),
             "%a = 'Иван' and b = %a and %a = b.a"
         );
         assert_eq!(
-            plan.bind(text, &HashSet::from(["b".into()])),
+            plan.bind(text, |name| name == "b"),
             "a = 'Иван' and %b = a and %a = %b.a"
         );
-        assert!(matches!(plan.bind(text, &HashSet::new()), Cow::Borrowed(_)));
+        assert!(matches!(plan.bind(text, |_| false), Cow::Borrowed(_)));
     }
 }

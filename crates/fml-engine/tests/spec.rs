@@ -173,6 +173,21 @@ async fn cast_takes_fhir_and_system_types_and_checks_values() {
 }
 
 #[tokio::test]
+async fn a_local_binding_shadows_a_constant_only_in_its_rule() {
+    let body = r#"let label = 'fallback';
+
+group Main(source src : Patient, target tgt : Patient) {
+  src.id as label where (label = %label and label = 'p1') -> tgt.id = label "local";
+  src where (label = 'fallback') -> tgt.active = true "constant";
+}
+"#;
+    assert_eq!(
+        run(body, patient()).await.unwrap(),
+        json!({"resourceType":"Patient", "id":"p1", "active":true})
+    );
+}
+
+#[tokio::test]
 async fn a_constant_that_refers_to_itself_is_an_error() {
     let body = r#"let a = b + 1;
 let b = a + 1;
