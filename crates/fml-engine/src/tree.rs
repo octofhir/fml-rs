@@ -255,9 +255,25 @@ impl Tree {
             type_name: resource_type,
             data: Data::Complex(Vec::with_capacity(object.len())),
         });
-        // Most objects have no shadow properties. Reuse one lookup buffer
-        // for objects that do, without scanning for every field.
-        let has_metadata = object.keys().any(|key| key.starts_with('_'));
+        self.load_properties(id, object, &ty, is_resource, types);
+        id
+    }
+
+    fn load_properties(
+        &mut self,
+        id: NodeId,
+        object: &Map<String, Value>,
+        ty: &Type,
+        is_resource: bool,
+        types: &Types<'_>,
+    ) {
+        // A single shadow can be matched by its borrowed name. For multiple
+        // shadows, reuse a single lookup buffer instead of scanning per field.
+        let mut shadows = object
+            .iter()
+            .filter_map(|(name, value)| name.strip_prefix('_').map(|base| (base, value)));
+        let first_shadow = shadows.next();
+        let multiple_shadows = shadows.next().is_some();
         let mut shadow = String::new();
         for (key, value) in object {
             if key == TYPE_KEY {
@@ -270,7 +286,7 @@ impl Tree {
             }
             // `_name` without `name`: a primitive that has only an id or extensions.
             if let Some(base) = key.strip_prefix('_') {
-                let (slot, child_ty, _) = self.slot_for_key(&ty, base, types);
+                let (slot, child_ty, _) = self.slot_for_key(ty, base, types);
                 let children = Children::load(items(value), |element| {
                     let child = self.primitive(Value::Null, child_ty.clone(), None);
                     self.load_primitive_element(child, element, types);
@@ -288,7 +304,7 @@ impl Tree {
                 });
                 continue;
             }
-            let (slot, child_ty, element) = self.slot_for_key(&ty, key, types);
+            let (slot, child_ty, element) = self.slot_for_key(ty, key, types);
             let children = Children::load(items(value), |item| {
                 // A value that names its type (`@type`) has that type.
                 let item_ty = match (item.get(TYPE_KEY).and_then(Value::as_str), &element) {
@@ -301,14 +317,17 @@ impl Tree {
                 self.load(item, item_ty, types)
             });
             // The primitives' `id` and `extension`, from the `_name` sibling.
-            if has_metadata {
+            let metadata = if multiple_shadows {
                 shadow.clear();
                 shadow.push('_');
                 shadow.push_str(key);
-                if let Some(elements) = object.get(&shadow) {
-                    for (&child, element) in children.iter().zip(items(elements)) {
-                        self.load_primitive_element(child, element, types);
-                    }
+                object.get(&shadow)
+            } else {
+                first_shadow.and_then(|(base, elements)| (base == key).then_some(elements))
+            };
+            if let Some(elements) = metadata {
+                for (&child, element) in children.iter().zip(items(elements)) {
+                    self.load_primitive_element(child, element, types);
                 }
             }
             let many = slot.many || value.is_array();
@@ -322,17 +341,27 @@ impl Tree {
                 values: children,
             });
         }
-        id
     }
 
     /// Loads a primitive's `_name` object (`id`, `extension`) into the primitive node.
     fn load_primitive_element(&mut self, primitive: NodeId, element: &Value, types: &Types<'_>) {
-        if !element.is_object() || !self.is_primitive(primitive) {
+        let Value::Object(object) = element else {
+            return;
+        };
+        if !self.is_primitive(primitive) {
             return;
         }
-        let holder = self.load(element, self.ty(primitive).clone(), types);
-        let properties = std::mem::take(self.properties_mut(holder));
-        *self.properties_mut(primitive) = properties;
+        let ty = self.ty(primitive).clone();
+        // Shadow objects are properties of the primitive itself. Only a
+        // resource-shaped input needs normal resource type resolution.
+        if object.contains_key("resourceType") {
+            let holder = self.load(element, ty, types);
+            let properties = std::mem::take(self.properties_mut(holder));
+            *self.properties_mut(primitive) = properties;
+        } else {
+            self.properties_mut(primitive).reserve_exact(object.len());
+            self.load_properties(primitive, object, &ty, false, types);
+        }
     }
 
     /// The element a JSON key holds: `valueString` is the choice `value` with type `string`.
@@ -847,6 +876,34 @@ pub(crate) fn capitalize(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn primitive_metadata_is_loaded_without_intermediate_nodes() {
+        let mut tree = Tree::default();
+        let types = Types::new(&fml_check::NoDefinitions);
+        let input = json!({
+            "given": ["Anna", null, "Lee"],
+            "_given": [{"id": "first"}, {"id":"missing"}, null],
+            "_family": {"id": "only"}
+        });
+        let root = tree.load(&input, Type::Unknown, &types);
+        // Root, four primitives and three id nodes. No orphan metadata holders.
+        assert_eq!(tree.len(), 8);
+        assert_eq!(tree.to_json(root), input);
+    }
+
+    #[test]
+    fn single_shadow_matches_only_its_primitive_even_when_listed_first() {
+        let mut tree = Tree::default();
+        let types = Types::new(&fml_check::NoDefinitions);
+        let input = json!({
+            "_given": [null, {"id":"middle"}],
+            "family": "Lee",
+            "given": ["Anna", "M"]
+        });
+        let root = tree.load(&input, Type::Unknown, &types);
+        assert_eq!(tree.to_json(root), input);
+    }
 
     #[test]
     fn exact_children_borrow_the_original_order_and_choices_keep_their_type() {
