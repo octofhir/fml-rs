@@ -1,7 +1,7 @@
 //! Definitions from FHIR packages: profiles, extensions and logical models over the core
 //! releases.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,8 +9,9 @@ use octofhir_fhirschema::{StructureDefinition, translate};
 use serde_json::Value;
 
 use crate::core::convert;
-use crate::definitions::{Definitions, Structure, TemplateId};
+use crate::definitions::{Definitions, Element, Structure, TemplateId, type_url};
 use crate::logical;
+use crate::types::{Lookup, Type, Types};
 
 /// StructureDefinitions loaded from FHIR packages (or any folder of JSON resources), in front of
 /// another set of definitions, usually [`CoreDefinitions`](crate::CoreDefinitions). A profile
@@ -49,7 +50,15 @@ impl<D: Definitions> PackageDefinitions<D> {
                     .map_err(|e| format!("StructureDefinition `{url}`: {e}"))?;
                 let schema = translate(definition, None)
                     .map_err(|e| format!("StructureDefinition `{url}`: {e}"))?;
-                Arc::new(convert(&schema, &url))
+                let mut structure = convert(&schema, &url);
+                if resource["derivation"] == "constraint" && resource["kind"] != "logical" {
+                    // Resolve the core type even when intermediate profiles are missing
+                    // or loaded later in the package.
+                    let types = Types::new(&self.base);
+                    let core = types.structure(&type_url(&structure.type_name, &url));
+                    inherit_wire_shape(&types, &core, &mut structure.elements);
+                }
+                Arc::new(structure)
             }
         };
         if let Some(version) = resource["version"].as_str() {
@@ -157,6 +166,27 @@ impl<D: Definitions> PackageDefinitions<D> {
 
     pub fn is_empty(&self) -> bool {
         self.by_url.is_empty()
+    }
+}
+
+/// A profile differential may omit the type or reduce max to one. Neither
+/// changes how a repeating element is represented in the underlying FHIR JSON.
+/// Only descend into the finite set of explicitly constrained children.
+fn inherit_wire_shape(types: &Types<'_>, parent: &Type, elements: &mut BTreeMap<String, Element>) {
+    for (name, element) in elements {
+        let Lookup::Found(base) = types.lookup(parent, name) else {
+            continue;
+        };
+        element.array = base.element.array;
+        element.index = base.element.index.or(element.index);
+        if element.types.is_empty() {
+            element.types.clone_from(&base.element.types);
+            element.choices.clone_from(&base.element.choices);
+        }
+        if !element.children.is_empty() {
+            let child = types.element_type(&base, None);
+            inherit_wire_shape(types, &child, Arc::make_mut(&mut element.children));
+        }
     }
 }
 
@@ -287,16 +317,24 @@ mod tests {
             "derivation": "constraint",
             "differential": { "element": [
                 { "id": "Patient", "path": "Patient" },
-                { "id": "Patient.identifier", "path": "Patient.identifier", "min": 1 }
+                { "id": "Patient.identifier", "path": "Patient.identifier", "min": 1 },
+                { "id": "Patient.name", "path": "Patient.name", "max": "1" },
+                { "id": "Patient.name.given", "path": "Patient.name.given", "max": "1" }
             ]}
         });
         assert_eq!(definitions.add(&profile), Ok(true));
         let types = Types::new(&definitions);
         let profile = types.structure("http://example.org/StructureDefinition/my-patient");
-        assert!(matches!(
-            types.lookup(&profile, "identifier"),
-            Lookup::Found(_)
-        ));
+        for (name, code) in [("identifier", "Identifier"), ("name", "HumanName")] {
+            let Lookup::Found(found) = types.lookup(&profile, name) else {
+                panic!("missing {name}");
+            };
+            assert!(found.element.array, "{name} must remain a JSON array");
+            assert_eq!(found.element.types, [code]);
+            if name == "name" {
+                assert!(found.element.children["given"].array);
+            }
+        }
         assert!(matches!(
             types.lookup(&profile, "birthDate"),
             Lookup::Found(_)

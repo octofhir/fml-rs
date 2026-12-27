@@ -14,7 +14,7 @@
 //! types and checks the value.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +28,9 @@ use fml_model::model::{
 use fml_model::{SOURCE_ELEMENT_EXTENSION, TARGET_ELEMENT_EXTENSION};
 use serde_json::{Value, json};
 
-use crate::expressions::{Expressions, Item, bind_variables, path_start_names};
+use crate::expressions::{ExpressionPlan, Expressions, Item};
 use crate::ids::{IdGenerator, RandomIds};
-use crate::terminology::{ConceptMapResolver, NoConceptMaps, TranslateService, translate};
+use crate::terminology::{CodeIndexes, ConceptMapResolver, NoConceptMaps, TranslateService};
 use crate::trace::{Phase, Trace, TraceEvent, TraceStatus, TraceVariable};
 use crate::tree::{NodeId, Tree};
 use crate::{datetime, transforms};
@@ -228,6 +228,9 @@ pub struct Engine<'a, X> {
     /// Group lookups, which look through every imported map: the maps do not change between
     /// transforms, so each answer is computed once.
     groups: Mutex<GroupCache>,
+    contained_codes: CodeIndexes<StructureMap>,
+    resolved_codes: CodeIndexes<Value>,
+    plans: Mutex<HashMap<String, Arc<ExpressionPlan>>>,
 }
 
 /// A target type with its FHIR type name.
@@ -238,9 +241,30 @@ type TypedTarget = (Type, Option<String>);
 /// answered from the cache.
 #[derive(Default)]
 struct GroupCache {
-    by_name: HashMap<(String, String), Found>,
-    by_types: HashMap<(String, String, String), Option<GroupRef>>,
-    default_target: HashMap<(String, String), Option<TypedTarget>>,
+    // Borrow the URL and ordered imports on a hit. Keeping them separate
+    // also distinguishes absent URLs, empty URLs and embedded delimiters.
+    maps: HashMap<Option<String>, HashMap<Vec<String>, ImportedGroups>>,
+}
+
+impl GroupCache {
+    fn get(&self, map: &StructureMap) -> Option<&ImportedGroups> {
+        self.maps.get(&map.url)?.get(&map.import)
+    }
+
+    fn entry(&mut self, map: &StructureMap) -> &mut ImportedGroups {
+        self.maps
+            .entry(map.url.clone())
+            .or_default()
+            .entry(map.import.clone())
+            .or_default()
+    }
+}
+
+#[derive(Default)]
+struct ImportedGroups {
+    by_name: HashMap<String, Found>,
+    by_types: HashMap<String, HashMap<String, Option<GroupRef>>>,
+    default_target: HashMap<String, Option<TypedTarget>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,19 +277,19 @@ enum Mode {
 /// Variables in scope: later entries hide earlier ones.
 #[derive(Debug, Clone, Default)]
 struct Vars {
-    entries: Vec<(Mode, String, NodeId)>,
+    entries: Vec<(Mode, Arc<str>, NodeId)>,
 }
 
 impl Vars {
     fn add(&mut self, mode: Mode, name: &str, node: NodeId) {
-        self.entries.push((mode, name.to_owned(), node));
+        self.entries.push((mode, Arc::from(name), node));
     }
 
     fn get(&self, mode: Mode, name: &str) -> Option<NodeId> {
         self.entries
             .iter()
             .rev()
-            .find(|(m, n, _)| *m == mode && n == name)
+            .find(|(m, n, _)| *m == mode && n.as_ref() == name)
             .map(|(_, _, node)| *node)
     }
 
@@ -279,7 +303,7 @@ impl Vars {
         self.entries
             .iter()
             .filter(|(mode, _, _)| *mode != Mode::Shared)
-            .map(|(_, name, _)| name.as_str())
+            .map(|(_, name, _)| name.as_ref())
     }
 }
 
@@ -358,7 +382,28 @@ impl<'a, X: Expressions> Engine<'a, X> {
             template_versions: true,
             lenient_translations: false,
             groups: Mutex::new(GroupCache::default()),
+            contained_codes: CodeIndexes::default(),
+            resolved_codes: CodeIndexes::default(),
+            plans: Mutex::default(),
         }
+    }
+
+    // Bound retention for hosts that process many different maps on one engine.
+    // Never retain resource values or hold a lock across evaluation.
+    fn expression_plan(&self, text: &str) -> Arc<ExpressionPlan> {
+        if text.len() > 4096 {
+            return Arc::new(ExpressionPlan::parse(text));
+        }
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = plans.get(text) {
+            return Arc::clone(plan);
+        }
+        let plan = Arc::new(ExpressionPlan::parse(text));
+        if plans.len() >= 256 {
+            plans.clear();
+        }
+        plans.insert(text.to_owned(), Arc::clone(&plan));
+        plan
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, GroupCache> {
@@ -434,7 +479,17 @@ impl<'a, X: Expressions> Engine<'a, X> {
     /// Transforms `source` with the map's first group; the target is created from the type of
     /// that group's target parameter.
     pub async fn transform(&self, map: &StructureMap, source: &Value) -> Result<Transformed> {
-        self.run(map, source, None).await
+        self.run(Arc::new(map.clone()), source, None).await
+    }
+
+    /// Reuse a compiled map across records without copying its rules. All mutable
+    /// transformation state, including target nodes and variables, is per call.
+    pub async fn transform_shared(
+        &self,
+        map: &Arc<StructureMap>,
+        source: &Value,
+    ) -> Result<Transformed> {
+        self.run(Arc::clone(map), source, None).await
     }
 
     /// Transforms `source` into an existing `target`.
@@ -444,16 +499,15 @@ impl<'a, X: Expressions> Engine<'a, X> {
         source: &Value,
         target: &Value,
     ) -> Result<Transformed> {
-        self.run(map, source, Some(target)).await
+        self.run(Arc::new(map.clone()), source, Some(target)).await
     }
 
     async fn run(
         &self,
-        map: &StructureMap,
+        map: Arc<StructureMap>,
         source: &Value,
         target: Option<&Value>,
     ) -> Result<Transformed> {
-        let map = Arc::new(map.clone());
         let group = map
             .group
             .first()
@@ -522,7 +576,11 @@ impl<'a, X: Expressions> Engine<'a, X> {
             });
             return Err(error);
         }
-        let in_target = run.tree.reachable(target_node);
+        let in_target = if run.produced.is_empty() {
+            HashSet::new()
+        } else {
+            run.tree.reachable(target_node)
+        };
         let produced = run
             .produced
             .iter()
@@ -583,17 +641,21 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
             let map = group.map.clone();
             let definition = group.group();
-            let position = format!("StructureMap.group[{}]", group.index);
+            let mut position = format!("StructureMap.group[{}]", group.index);
             self.record(run, Phase::Enter, &map, &position, &vars, Vec::new());
             if let Some(extends) = &definition.extends {
                 let base = self.group_by_name(&map, extends)?;
                 self.execute_group(run, base, vars.clone(), false).await?;
             }
             let mut vars = vars;
+            // Keep a single path buffer for sibling and nested rules. Trace
+            // events and errors take their own snapshot when needed.
+            let group_len = position.len();
             for (index, rule) in definition.rule.iter().enumerate() {
-                let rule_position = format!("{position}.rule[{index}]");
-                self.execute_rule(run, &group, rule, &rule_position, &mut vars, at_root)
+                write!(position, ".rule[{index}]").unwrap();
+                self.execute_rule(run, &group, rule, &mut position, &mut vars, at_root)
                     .await?;
+                position.truncate(group_len);
             }
             self.record(run, Phase::Exit, &map, &position, &vars, Vec::new());
             run.depth -= 1;
@@ -609,13 +671,19 @@ impl<'a, X: Expressions> Engine<'a, X> {
                 index,
             });
         }
-        let key = (imports_key(map), name.to_owned());
-        let cached = self.cache().by_name.get(&key).cloned();
+        let cached = self
+            .cache()
+            .get(map)
+            .and_then(|groups| groups.by_name.get(name))
+            .cloned();
         let found = match cached {
             Some(found) => found,
             None => {
                 let found = self.find_imported_group_by_name(map, name);
-                self.cache().by_name.insert(key, found.clone());
+                self.cache()
+                    .entry(map)
+                    .by_name
+                    .insert(name.to_owned(), found.clone());
                 found
             }
         };
@@ -676,12 +744,21 @@ impl<'a, X: Expressions> Engine<'a, X> {
                 index,
             });
         }
-        let key = (imports_key(map), source.to_owned(), target.to_owned());
-        if let Some(found) = self.cache().by_types.get(&key) {
+        if let Some(found) = self
+            .cache()
+            .get(map)
+            .and_then(|groups| groups.by_types.get(source))
+            .and_then(|targets| targets.get(target))
+        {
             return found.clone();
         }
         let found = self.find_imported_group_by_types(map, source, target);
-        self.cache().by_types.insert(key, found.clone());
+        self.cache()
+            .entry(map)
+            .by_types
+            .entry(source.to_owned())
+            .or_default()
+            .insert(target.to_owned(), found.clone());
         found
     }
 
@@ -792,6 +869,12 @@ impl<'a, X: Expressions> Engine<'a, X> {
         target: Option<&str>,
     ) -> Option<GroupRef> {
         let target = target?;
+        // A template-specific group can only match a source carrying a
+        // templateId. Avoid resolving every wildcard import for ordinary FHIR
+        // elements. The type-based fallback still runs for these values.
+        if run.tree.children(source, "templateId").is_empty() {
+            return None;
+        }
         let fits = |owner: &StructureMap, group: &Group| -> bool {
             group.type_mode.is_some()
                 && matches!(group.input.as_slice(), [s, t]
@@ -837,85 +920,93 @@ impl<'a, X: Expressions> Engine<'a, X> {
 
     // ---- Rules ------------------------------------------------------------------------------
 
-    fn execute_rule<'r>(
-        &'r self,
-        run: &'r mut Run,
-        group: &'r GroupRef,
-        rule: &'r Rule,
-        position: &'r str,
-        vars: &'r mut Vars,
+    // The group future already owns space for one active rule. Only
+    // nested rules need to allocate another frame for recursion.
+    async fn execute_rule(
+        &self,
+        run: &mut Run,
+        group: &GroupRef,
+        rule: &Rule,
+        position: &mut String,
+        vars: &mut Vars,
         at_root: bool,
-    ) -> BoxFuture<'r, Result<()>> {
-        Box::pin(async move {
-            self.check_limits(run)?;
-            self.record(run, Phase::Enter, &group.map, position, vars, Vec::new());
-            let mut bindings = vec![vars.clone()];
-            for (index, source) in rule.source.iter().enumerate() {
-                let logged = run.log.len();
-                let mut next = Vec::new();
-                for binding in &bindings {
-                    next.extend(
-                        self.process_source(run, group, rule, source, binding)
-                            .await
-                            .map_err(|e| {
-                                e.at(&group.map, &format!("{position}.source[{index}]"))
-                            })?,
-                    );
-                }
-                bindings = next;
-                if run.trace.is_some() {
-                    let messages = run.log[logged..].to_vec();
-                    let shown = bindings.first().cloned().unwrap_or_else(|| vars.clone());
-                    let step = format!("{position}.source[{index}]");
-                    self.record(run, Phase::Step, &group.map, &step, &shown, messages);
-                }
-            }
-            let source_variable = match rule.source.as_slice() {
-                [single] => single.variable.as_deref(),
-                _ => None,
+    ) -> Result<()> {
+        self.check_limits(run)?;
+        self.record(run, Phase::Enter, &group.map, position, vars, Vec::new());
+        // The first source only reads the enclosing scope. Materialize
+        // bindings for matches, including each combination of later sources.
+        let mut bindings = Vec::new();
+        if rule.source.is_empty() {
+            bindings.push(vars.clone());
+        }
+        for (index, source) in rule.source.iter().enumerate() {
+            let logged = run.log.len();
+            let mut next = Vec::new();
+            let inputs = if index == 0 {
+                std::slice::from_ref(&*vars)
+            } else {
+                bindings.as_slice()
             };
-            for mut binding in bindings {
-                for (index, target) in rule.target.iter().enumerate() {
-                    self.process_target(
-                        run,
-                        group,
-                        rule,
-                        target,
-                        &mut binding,
-                        vars,
-                        source_variable,
-                        at_root,
-                    )
+            for binding in inputs {
+                self.process_source(run, group, rule, source, binding, &mut next)
                     .await
-                    .map_err(|e| e.at(&group.map, &format!("{position}.target[{index}]")))?;
-                    if run.trace.is_some() {
-                        let step = format!("{position}.target[{index}]");
-                        self.record(run, Phase::Step, &group.map, &step, &binding, Vec::new());
-                    }
-                }
-                // The named groups run first, then the nested rules (fml.md, "Dependent Rules").
-                for dependent in &rule.dependent {
-                    self.execute_dependency(run, group, rule, dependent, &binding)
-                        .await
-                        .map_err(|e| e.at(&group.map, position))?;
-                }
-                for (index, child) in rule.rule.iter().enumerate() {
-                    let child_position = format!("{position}.rule[{index}]");
-                    self.execute_rule(run, group, child, &child_position, &mut binding, false)
-                        .await?;
-                }
-                if rule.dependent.is_empty()
-                    && rule.rule.is_empty()
-                    && let Some((source, target)) = simple_copy(rule)
-                {
-                    self.default_copy(run, group, rule, source, target, &binding)
-                        .await
-                        .map_err(|e| e.at(&group.map, position))?;
+                    .map_err(|e| e.at(&group.map, &format!("{position}.source[{index}]")))?;
+            }
+            bindings = next;
+            if run.trace.is_some() {
+                let messages = run.log[logged..].to_vec();
+                let shown = bindings.first().unwrap_or(vars);
+                let step = format!("{position}.source[{index}]");
+                self.record(run, Phase::Step, &group.map, &step, shown, messages);
+            }
+        }
+        let source_variable = match rule.source.as_slice() {
+            [single] => single.variable.as_deref(),
+            _ => None,
+        };
+        for mut binding in bindings {
+            for (index, target) in rule.target.iter().enumerate() {
+                self.process_target(
+                    run,
+                    group,
+                    rule,
+                    target,
+                    &mut binding,
+                    vars,
+                    source_variable,
+                    at_root,
+                )
+                .await
+                .map_err(|e| e.at(&group.map, &format!("{position}.target[{index}]")))?;
+                if run.trace.is_some() {
+                    let step = format!("{position}.target[{index}]");
+                    self.record(run, Phase::Step, &group.map, &step, &binding, Vec::new());
                 }
             }
-            self.record(run, Phase::Exit, &group.map, position, vars, Vec::new());
-            Ok(())
-        })
+            // The named groups run first, then the nested rules (fml.md, "Dependent Rules").
+            for dependent in &rule.dependent {
+                self.execute_dependency(run, group, rule, dependent, &binding)
+                    .await
+                    .map_err(|e| e.at(&group.map, position))?;
+            }
+            for (index, child) in rule.rule.iter().enumerate() {
+                let parent_len = position.len();
+                write!(position, ".rule[{index}]").unwrap();
+                Box::pin(self.execute_rule(run, group, child, position, &mut binding, false))
+                    .await?;
+                position.truncate(parent_len);
+            }
+            if rule.dependent.is_empty()
+                && rule.rule.is_empty()
+                && let Some((source, target)) = simple_copy(rule)
+            {
+                self.default_copy(run, group, rule, source, target, &binding)
+                    .await
+                    .map_err(|e| e.at(&group.map, position))?;
+            }
+        }
+        self.record(run, Phase::Exit, &group.map, position, vars, Vec::new());
+        Ok(())
     }
 
     /// Stops the transform when the caller cancelled it or it ran past its limits.
@@ -972,9 +1063,9 @@ impl<'a, X: Expressions> Engine<'a, X> {
             .entries
             .iter()
             .rev()
-            .filter(|(mode, name, _)| *mode != Mode::Shared && seen.insert(name.clone()))
+            .filter(|(mode, name, _)| *mode != Mode::Shared && seen.insert(name.as_ref()))
             .map(|(mode, name, node)| TraceVariable {
-                name: name.clone(),
+                name: name.to_string(),
                 context_type: match mode {
                     Mode::Input => "input",
                     _ => "output",
@@ -1136,22 +1227,27 @@ impl<'a, X: Expressions> Engine<'a, X> {
         rule: &Rule,
         source: &Source,
         vars: &Vars,
-    ) -> Result<Vec<Vars>> {
+        bindings: &mut Vec<Vars>,
+    ) -> Result<()> {
         let context = vars.get(Mode::Input, &source.context).ok_or_else(|| {
             Error::in_rule(
                 rule,
                 format!("unknown source variable `{}`", source.context),
             )
         })?;
-        let mut items = vec![context];
-        for element in element_path(
+        let mut elements = element_path(
             source.element.as_deref(),
             &source.extension,
             SOURCE_ELEMENT_EXTENSION,
-        ) {
+        );
+        let mut items = match elements.next() {
+            Some(first) => run.tree.children(context, first),
+            None => vec![context],
+        };
+        for element in elements {
             items = items
                 .iter()
-                .flat_map(|&item| run.tree.children(item, &element))
+                .flat_map(|&item| run.tree.children(item, element))
                 .collect();
         }
         check_cardinality(rule, source, items.len())?;
@@ -1165,10 +1261,14 @@ impl<'a, X: Expressions> Engine<'a, X> {
             items = self.evaluate(run, group, default, None, vars).await?;
         }
         let with_item = |item: NodeId| {
-            let mut bound = vars.clone();
-            if let Some(variable) = &source.variable {
-                bound.add(Mode::Input, variable, item);
-            }
+            let Some(variable) = &source.variable else {
+                return vars.clone();
+            };
+            let mut bound = Vars {
+                entries: Vec::with_capacity(vars.entries.len() + 1),
+            };
+            bound.entries.extend_from_slice(&vars.entries);
+            bound.add(Mode::Input, variable, item);
             bound
         };
         if let Some(condition) = &source.condition {
@@ -1223,7 +1323,8 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
             _ => {}
         }
-        Ok(items.into_iter().map(with_item).collect())
+        bindings.extend(items.into_iter().map(with_item));
+        Ok(())
     }
 
     // ---- Targets ----------------------------------------------------------------------------
@@ -1241,12 +1342,12 @@ impl<'a, X: Expressions> Engine<'a, X> {
         at_root: bool,
     ) -> Result<()> {
         let types = self.types();
-        let elements = element_path(
+        let mut elements = element_path(
             target.element.as_deref(),
             &target.extension,
             TARGET_ELEMENT_EXTENSION,
         );
-        let element = elements.last().cloned();
+        let element = elements.next_back();
         let mut destination = match &target.context {
             Some(context) => Some(vars.get(Mode::Output, context).ok_or_else(|| {
                 Error::in_rule(rule, format!("unknown target variable `{context}`"))
@@ -1262,7 +1363,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
             && value.is_none()
         {
             let mut dest = dest;
-            for intermediate in elements.iter().take(elements.len().saturating_sub(1)) {
+            for intermediate in elements {
                 dest = run
                     .tree
                     .make_property(dest, intermediate, &types)
@@ -1276,14 +1377,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
                     .evaluate_transform(run, group, rule, target, vars)
                     .await?;
                 if values.len() > 1 {
-                    self.check_several(
-                        run,
-                        rule,
-                        target,
-                        destination,
-                        element.as_deref(),
-                        values.len(),
-                    )?;
+                    self.check_several(run, rule, target, destination, element, values.len())?;
                 }
                 values
             } else {
@@ -1294,7 +1388,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
                     target,
                     vars,
                     destination,
-                    element.as_deref(),
+                    element,
                     source_variable,
                     at_root,
                 )
@@ -1304,7 +1398,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
             };
             if let Some(dest) = destination {
                 for &item in &produced {
-                    match &element {
+                    match element {
                         Some(element) => {
                             run.tree
                                 .set_property(dest, element, item, &types)
@@ -1317,7 +1411,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
             value = produced.last().copied();
         } else if let (Some(dest), None) = (destination, value) {
-            value = Some(match &element {
+            value = Some(match element {
                 Some(element) => {
                     let created = run
                         .tree
@@ -1672,12 +1766,18 @@ impl<'a, X: Expressions> Engine<'a, X> {
         if let Some(found) = self.default_target_in(&group.map, source_type) {
             return Some(found);
         }
-        let key = (imports_key(&group.map), source_type.to_owned());
-        if let Some(found) = self.cache().default_target.get(&key) {
+        if let Some(found) = self
+            .cache()
+            .get(&group.map)
+            .and_then(|groups| groups.default_target.get(source_type))
+        {
             return found.clone();
         }
         let found = self.find_default_target_type(group, source_type);
-        self.cache().default_target.insert(key, found.clone());
+        self.cache()
+            .entry(&group.map)
+            .default_target
+            .insert(source_type.to_owned(), found.clone());
         found
     }
 
@@ -1738,34 +1838,42 @@ impl<'a, X: Expressions> Engine<'a, X> {
             .await?;
         let map_url = self.argument_text(run, group, parameters, 1, vars).await?;
         let output = self.argument_text(run, group, parameters, 2, vars).await?;
-        let concept_map = match map_url.strip_prefix('#') {
-            Some(id) => Some(
-                group
-                    .map
-                    .contained
-                    .iter()
-                    .find(|r| r["resourceType"] == "ConceptMap" && r["id"] == id)
-                    .cloned()
-                    .map(Arc::new)
-                    .ok_or_else(|| fail(format!("no contained ConceptMap `{id}`")))?,
-            ),
-            None => self.concept_maps.resolve(&map_url),
-        };
-        if concept_map.is_none() && self.translator.is_none() {
-            return Err(fail(format!("ConceptMap `{map_url}` not found")));
+        enum TranslationSource<'a> {
+            Contained(usize),
+            Resolved(Arc<Value>),
+            Service(&'a dyn TranslateService),
         }
+        let lookup = if let Some(id) = map_url.strip_prefix('#') {
+            // Keep only the slot, never clone the embedded ConceptMap.
+            let slot = group
+                .map
+                .contained
+                .iter()
+                .position(|r| r["resourceType"] == "ConceptMap" && r["id"] == id)
+                .ok_or_else(|| fail(format!("no contained ConceptMap `{id}`")))?;
+            TranslationSource::Contained(slot)
+        } else if let Some(map) = self.concept_maps.resolve(&map_url) {
+            TranslationSource::Resolved(map)
+        } else if let Some(service) = self.translator {
+            TranslationSource::Service(service)
+        } else {
+            return Err(fail(format!("ConceptMap `{map_url}` not found")));
+        };
         let codes = self.codes_of(run, source);
         let mut translation = None;
         let mut reported = false;
         for (system, code) in &codes {
-            let found = match (&concept_map, self.translator) {
-                (Some(concept_map), _) => translate(concept_map, system.as_deref(), code),
-                (None, Some(translator)) => {
-                    translator
-                        .translate(&map_url, system.as_deref(), code)
-                        .await
+            let found = match &lookup {
+                TranslationSource::Contained(i) => {
+                    self.contained_codes
+                        .contained(&group.map, *i, system.as_deref(), code)
                 }
-                (None, None) => unreachable!("checked above"),
+                TranslationSource::Resolved(map) => {
+                    self.resolved_codes.resolved(map, system.as_deref(), code)
+                }
+                TranslationSource::Service(service) => {
+                    service.translate(&map_url, system.as_deref(), code).await
+                }
             };
             let found = match found {
                 Ok(found) => found,
@@ -1799,26 +1907,30 @@ impl<'a, X: Expressions> Engine<'a, X> {
         };
 
         let types = self.types();
-        let mut coding = serde_json::Map::new();
-        if let Some(system) = &translation.system {
-            coding.insert("system".into(), system.clone().into());
-        }
-        if let Some(code) = &translation.code {
-            coding.insert("code".into(), code.clone().into());
-        }
-        if let Some(display) = &translation.display {
-            coding.insert("display".into(), display.clone().into());
-        }
-        let text = |value: &Option<String>| value.clone().map_or(Value::Null, Value::String);
         let (json, type_name) = match output.as_str() {
-            "code" => (text(&translation.code), "code"),
-            "system" => (text(&translation.system), "uri"),
-            "display" => (text(&translation.display), "string"),
-            "Coding" => (Value::Object(coding), "Coding"),
-            "CodeableConcept" => (
-                json!({ "coding": [Value::Object(coding)] }),
-                "CodeableConcept",
-            ),
+            "code" => (Value::from(translation.code), "code"),
+            "system" => (Value::from(translation.system), "uri"),
+            "display" => (Value::from(translation.display), "string"),
+            "Coding" | "CodeableConcept" => {
+                let mut coding = serde_json::Map::with_capacity(3);
+                for (field, value) in [
+                    ("system", translation.system),
+                    ("code", translation.code),
+                    ("display", translation.display),
+                ] {
+                    if let Some(value) = value {
+                        coding.insert(field.into(), Value::String(value));
+                    }
+                }
+                if output == "Coding" {
+                    (Value::Object(coding), "Coding")
+                } else {
+                    (
+                        json!({ "coding": [Value::Object(coding)] }),
+                        "CodeableConcept",
+                    )
+                }
+            }
             other => return Err(fail(format!("unknown translate output `{other}`"))),
         };
         let ty = types.structure(&type_url(type_name, CORE));
@@ -1994,7 +2106,8 @@ impl<'a, X: Expressions> Engine<'a, X> {
         Box::pin(async move {
             // Only the variables the expression names: serializing every variable in scope for
             // every expression would copy the whole input each time.
-            let referenced = path_start_names(expression);
+            let plan = self.expression_plan(expression);
+            let referenced = &plan.names;
             let mut names: HashSet<String> = vars
                 .names()
                 .filter(|name| referenced.contains(*name))
@@ -2018,11 +2131,11 @@ impl<'a, X: Expressions> Engine<'a, X> {
                     }
                 }
             }
-            let bound = bind_variables(expression, &names);
+            let bound = plan.bind(expression, &names);
             let focus = focus.map(|node| self.item(run, node));
             let results = self
                 .expressions
-                .evaluate(&bound, focus.as_ref(), &variables)
+                .evaluate_owned(&bound, focus, variables)
                 .await
                 .map_err(|e| Error::new(format!("`{expression}`: {e}")))?;
             let types = self.types();
@@ -2076,21 +2189,17 @@ impl<'a, X: Expressions> Engine<'a, X> {
 
 /// The element path of a source or target: the element and the segments in the element
 /// extension.
-fn element_path(
-    element: Option<&str>,
-    extensions: &[fml_model::model::Extension],
-    url: &str,
-) -> Vec<String> {
-    element
-        .map(str::to_owned)
-        .into_iter()
-        .chain(
-            extensions
-                .iter()
-                .filter(|e| e.url == url)
-                .filter_map(|e| e.value_string.clone()),
-        )
-        .collect()
+fn element_path<'a>(
+    element: Option<&'a str>,
+    extensions: &'a [fml_model::model::Extension],
+    url: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a str> {
+    element.into_iter().chain(
+        extensions
+            .iter()
+            .filter(move |e| e.url == url)
+            .filter_map(|e| e.value_string.as_deref()),
+    )
 }
 
 /// Target list modes (the `StructureMapTargetListMode` codes; the IG leaves them to be
@@ -2180,21 +2289,11 @@ fn check_cardinality(rule: &Rule, source: &Source, count: usize) -> Result<()> {
     Ok(())
 }
 
-/// The key of a map's imports in the group cache: its URL and what it imports.
-fn imports_key(map: &StructureMap) -> String {
-    let mut key = map.url.clone().unwrap_or_default();
-    for import in &map.import {
-        key.push('\n');
-        key.push_str(import);
-    }
-    key
-}
-
 /// A dependent group argument's variable name.
-fn parameter_name(parameter: &Parameter) -> String {
+fn parameter_name(parameter: &Parameter) -> std::borrow::Cow<'_, str> {
     match &parameter.value {
-        ParameterValue::Id(name) | ParameterValue::String(name) => name.clone(),
-        other => format!("{other:?}"),
+        ParameterValue::Id(name) | ParameterValue::String(name) => name.as_str().into(),
+        other => format!("{other:?}").into(),
     }
 }
 

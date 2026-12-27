@@ -8,6 +8,7 @@
 //! folder of R4 JSON examples (hl7.org/fhir/R4/examples-json.zip), `FML_XVER_EXPECTED` the R5
 //! examples (hl7.org/fhir/R5/examples-json.zip); all default to what `scripts/fetch-corpus.sh`
 //! downloads into `corpus/`. Without the maps and the R4 examples it does nothing.
+//! Set `FML_XVER_DETAILS=1` to include each failing file and warning, including source codes.
 #![cfg(feature = "fhirpath")]
 
 use std::collections::BTreeMap;
@@ -88,21 +89,29 @@ async fn convert(
     .with_maps(&maps)
     .with_concept_maps(&concept_maps);
 
+    let details = std::env::var("FML_XVER_DETAILS").as_deref() == Ok("1");
     let mut converted = 0;
     let mut compared = 0;
     let mut equal = 0;
     let mut equal_without_text = 0;
     let mut differences: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut with_warnings = 0;
+    let mut warning_examples = BTreeMap::new();
+    let mut invalid_json = 0;
+    let mut missing_type = 0;
     let mut no_map = 0;
     let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let examples = files(&examples, "json");
     for path in &examples {
         let Ok(source) = serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap())
         else {
+            invalid_json += 1;
+            eprintln!("  invalid JSON in {}", path.display());
             continue;
         };
         let Some(resource_type) = source["resourceType"].as_str() else {
+            missing_type += 1;
+            eprintln!("  missing or non-string resourceType in {}", path.display());
             continue;
         };
         let url = format!(
@@ -113,13 +122,23 @@ async fn convert(
             no_map += 1;
             continue;
         };
-        match engine.transform(&map, &source).await {
+        match engine.transform_shared(&map, &source).await {
             Ok(result) => {
                 converted += 1;
+                let name = path.file_name().unwrap();
                 if !result.warnings.is_empty() {
                     with_warnings += 1;
+                    if details {
+                        for warning in &result.warnings {
+                            eprintln!("warning  {}  {warning}", name.to_string_lossy());
+                        }
+                    }
+                    // Count affected resources once, even with multiple warnings.
+                    let (count, _) = warning_examples
+                        .entry(resource_type.to_owned())
+                        .or_insert((0usize, name));
+                    *count += 1;
                 }
-                let name = path.file_name().unwrap();
                 if let Ok(text) = std::fs::read_to_string(expected.join(name))
                     && let Ok(want) = serde_json::from_str::<Value>(&text)
                 {
@@ -151,6 +170,13 @@ async fn convert(
                 }
             }
             Err(error) => {
+                if details {
+                    eprintln!(
+                        "error  {}  {}",
+                        path.file_name().unwrap().to_string_lossy(),
+                        error.message
+                    );
+                }
                 // Group by message with the varying parts (quoted values) blanked.
                 let mut key = String::new();
                 let mut quoted = false;
@@ -171,11 +197,26 @@ async fn convert(
         }
     }
     let failed: usize = errors.values().map(Vec::len).sum();
+    assert_eq!(
+        examples.len(),
+        converted + failed + no_map + invalid_json + missing_type
+    );
     eprintln!(
-        "{}: {} examples, {converted} converted ({with_warnings} with values left out), {failed} failed, {no_map} without a map",
+        "{}: {} examples, {converted} converted ({with_warnings} with values left out), {failed} failed, {no_map} without a map, {invalid_json} invalid JSON, {missing_type} missing resource type",
         direction.folder,
         examples.len()
     );
+    if !warning_examples.is_empty() {
+        let mut ranked: Vec<_> = warning_examples.into_iter().collect();
+        ranked.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+        eprintln!("  examples with values left out by resource type:");
+        for (resource_type, (count, name)) in ranked {
+            eprintln!(
+                "  {count:4}  {resource_type}   e.g. {}",
+                name.to_string_lossy()
+            );
+        }
+    }
     eprintln!(
         "compared with the {} examples: {compared}; equal {equal}, equal apart from the narrative {equal_without_text}",
         direction.target

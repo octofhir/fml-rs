@@ -3,10 +3,11 @@
 //! The engine evaluates `where`, `check`, `log`, `default` and `evaluate` through [`Expressions`],
 //! so it builds without a FHIRPath implementation; the `fhirpath` feature provides one.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::future::Future;
 
-use fml_syntax::{AstNode, SyntaxKind, SyntaxNode, TextSize, parse};
+use fml_syntax::{AstNode, SyntaxKind, SyntaxNode, parse};
 use serde_json::Value;
 
 /// A value passed to or returned by FHIRPath: FHIR JSON and its FHIR type where known
@@ -27,6 +28,17 @@ pub trait Expressions {
         focus: Option<&Item>,
         variables: &[(String, Item)],
     ) -> impl Future<Output = Result<Vec<Item>, String>>;
+
+    /// Evaluate materialized inputs. Hosts that retain JSON can move it into
+    /// their own representation. Existing borrowed evaluators need no changes.
+    fn evaluate_owned(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<Vec<Item>, String>> {
+        async move { self.evaluate(expression, focus.as_ref(), &variables).await }
+    }
 }
 
 /// A shared evaluator: one FHIRPath engine for many transforms.
@@ -38,6 +50,15 @@ impl<T: Expressions> Expressions for &T {
         variables: &[(String, Item)],
     ) -> impl Future<Output = Result<Vec<Item>, String>> {
         (**self).evaluate(expression, focus, variables)
+    }
+
+    fn evaluate_owned(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<Vec<Item>, String>> {
+        (**self).evaluate_owned(expression, focus, variables)
     }
 }
 
@@ -62,70 +83,82 @@ impl Expressions for NoExpressions {
 /// that is a variable refers to it (the reference engine resolves such names before the focus),
 /// so `item.answer` with a variable `item` becomes `%item.answer`.
 pub fn bind_variables(expression: &str, variables: &HashSet<String>) -> String {
-    const PREFIX: &str = "let _ = ";
-    let source = format!("{PREFIX}{expression};");
-    let parse = parse(&source);
-    let Some(constant) = parse.tree().constants().next() else {
-        return expression.to_owned();
-    };
-    let Some(root) = constant.expression() else {
-        return expression.to_owned();
-    };
-    let mut positions: Vec<TextSize> = root
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::NameRef && is_path_start(node))
-        .filter_map(|node| {
-            let token = node.first_token()?;
-            (token.kind() == SyntaxKind::Ident && variables.contains(token.text()))
-                .then(|| token.text_range().start())
-        })
-        .collect();
-    positions.sort();
-    let mut out = String::with_capacity(expression.len() + positions.len());
-    let mut last = PREFIX.len();
-    for position in positions {
-        let position = usize::from(position);
-        out.push_str(&source[last..position]);
-        out.push('%');
-        last = position;
-    }
-    out.push_str(&source[last..source.len() - 1]);
-    out
+    ExpressionPlan::parse(expression)
+        .bind(expression, variables)
+        .into_owned()
 }
 
-/// The names in `expression` that can refer to the map's variables: those that start a path
-/// (`item` and `x` in `item.answer.where(x > 1)`) and `%name` constants.
-pub fn path_start_names(expression: &str) -> HashSet<String> {
-    let source = format!("let _ = {expression};");
-    let parse = parse(&source);
-    let Some(root) = parse
-        .tree()
-        .constants()
-        .next()
-        .and_then(|constant| constant.expression())
-    else {
-        return HashSet::new();
-    };
-    let names = root
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::NameRef && is_path_start(node))
-        .filter_map(|node| node.first_token())
-        .filter(|token| token.kind() == SyntaxKind::Ident)
-        .map(|token| token.text().to_owned());
-    // `%name` names a variable explicitly.
-    let constants = root
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::ExternalConstant)
-        .filter_map(|node| {
-            node.children_with_tokens()
-                .filter_map(|e| e.into_token())
-                .find(|t| t.kind() == SyntaxKind::Ident)
-                .map(|t| t.text().to_owned())
-        });
-    names.chain(constants).collect()
+/// Only syntax is reusable. Groups can bind different variables for identical text.
+#[derive(Default)]
+pub(crate) struct ExpressionPlan {
+    pub(crate) names: HashSet<String>,
+    // Byte ranges of bare names. Explicit %variables are never rewritten.
+    bare: Vec<std::ops::Range<usize>>,
+}
+
+impl ExpressionPlan {
+    pub(crate) fn parse(expression: &str) -> Self {
+        const PREFIX: &str = "let _ = ";
+        let source = format!("{PREFIX}{expression};");
+        let parsed = parse(&source);
+        let mut plan = Self::default();
+        let Some(root) = parsed
+            .tree()
+            .constants()
+            .next()
+            .and_then(|c| c.expression())
+        else {
+            return plan;
+        };
+        for node in root.syntax().descendants() {
+            match node.kind() {
+                SyntaxKind::NameRef if is_path_start(&node) => {
+                    if let Some(token) =
+                        node.first_token().filter(|t| t.kind() == SyntaxKind::Ident)
+                    {
+                        let start = usize::from(token.text_range().start()) - PREFIX.len();
+                        plan.bare.push(start..start + token.text().len());
+                        plan.names.insert(token.text().to_owned());
+                    }
+                }
+                SyntaxKind::ExternalConstant => {
+                    if let Some(token) = node
+                        .children_with_tokens()
+                        .filter_map(|e| e.into_token())
+                        .find(|t| t.kind() == SyntaxKind::Ident)
+                    {
+                        plan.names.insert(token.text().to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        plan
+    }
+
+    pub(crate) fn bind<'e>(
+        &self,
+        expression: &'e str,
+        variables: &HashSet<String>,
+    ) -> Cow<'e, str> {
+        let mut out = String::new();
+        let mut last = 0;
+        for range in &self.bare {
+            if variables.contains(&expression[range.clone()]) {
+                if out.is_empty() {
+                    out.reserve(expression.len() + self.bare.len());
+                }
+                out.push_str(&expression[last..range.start]);
+                out.push('%');
+                last = range.start;
+            }
+        }
+        if out.is_empty() {
+            return Cow::Borrowed(expression);
+        }
+        out.push_str(&expression[last..]);
+        Cow::Owned(out)
+    }
 }
 
 /// Whether a name starts a path, rather than following a `.`.
@@ -162,9 +195,25 @@ mod tests {
 
     #[test]
     fn finds_the_names_that_can_be_variables() {
-        let names = path_start_names("item.answer.where(x > 1) and %s1.substring(0) = y.z");
+        let names =
+            ExpressionPlan::parse("item.answer.where(x > 1) and %s1.substring(0) = y.z").names;
         let mut names: Vec<_> = names.into_iter().collect();
         names.sort();
         assert_eq!(names, vec!["item", "s1", "x", "y"]);
+    }
+
+    #[test]
+    fn rebinds_the_same_expression_per_scope() {
+        let text = "a = 'Иван' and b = a and %a = b.a";
+        let plan = ExpressionPlan::parse(text);
+        assert_eq!(
+            plan.bind(text, &HashSet::from(["a".into()])),
+            "%a = 'Иван' and b = %a and %a = b.a"
+        );
+        assert_eq!(
+            plan.bind(text, &HashSet::from(["b".into()])),
+            "a = 'Иван' and %b = a and %a = %b.a"
+        );
+        assert!(matches!(plan.bind(text, &HashSet::new()), Cow::Borrowed(_)));
     }
 }

@@ -3,13 +3,46 @@
 A StructureMap engine for the [FHIR Mapping Language](https://build.fhir.org/ig/HL7/mapping-language-ig/):
 runs maps over FHIR JSON, the way the HL7 reference engine does.
 
+## Try a Patient batch
+
+With Rust 1.98 or later, run the [Patient example](examples/patient_batch.rs)
+from the workspace root. It uses embedded R4 definitions and full FHIRPath.
+
+```sh
+cargo run --locked -p fml-engine --features fhirpath --example patient_batch
+```
+
+The map keeps each Patient ID and selects work email addresses. The first
+output has only `alex@example.org` in `telecom`. The second Patient has a work
+phone only, so its output omits `telecom`. The example checks both complete
+outputs and treats warnings or unexpected extra resources as failures.
+
+### Use the example in your own Rust application
+
+For the published **0.2.8** crates, add these dependencies to `Cargo.toml`.
+
+```toml
+[dependencies]
+fml-check = { version = "=0.2.8", features = ["fhirschema"] }
+fml-engine = { version = "=0.2.8", features = ["fhirpath"] }
+fml-model = "=0.2.8"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Copy `examples/patient_batch.rs` into `src/main.rs` and replace
+`engine.transform_shared(&map, source)` with `engine.transform(&map, source)`.
+Run `cargo run`. The checkout adds the unreleased `transform_shared` method.
+Both versions can reuse the compiled map, definitions and evaluator.
+
+## Features
+
 - **Passes the reference tests.** Every JSON structure-mapping test of the
   [FHIR test cases](https://github.com/FHIR/fhir-test-cases) (12 of 12, R4B and R5).
 - **Converts FHIR versions.** With the HL7 [cross-version maps](https://github.com/HL7/fhir-cross-version)
-  and their ConceptMaps, it converts 2,863 of the 2,881 R4 specification examples that have a
-  map to R5: R4 `medicationReference` becomes the R5 CodeableReference, Encounter `class` becomes a
-  list of CodeableConcepts, and so on. A code a ConceptMap does not know is left out, as the
-  reference engine does, and reported in `warnings`.
+  and their ConceptMaps, a local corpus run converted 2,863 of 2,880 mapped R4
+  resources to R5. Of those conversions, 60 reported omitted values. See
+  [translation checks](#check-translation-results) before using the output.
 - **The whole language.** Groups and `extends`, source filters (type, `where`, `check`, `log`,
   list modes, `default`), targets that create or reuse elements (repeating, choice elements written
   as `valueReference`, `share`), dependent groups, default groups chosen by type, imported maps,
@@ -63,6 +96,110 @@ let output = Engine::new(&definitions, expressions)
     .await?;
 println!("{}", output.target);        // also: output.produced, output.warnings
 ```
+
+## Check translation results
+
+Run the [local ConceptMap example](examples/translate.rs) from the workspace
+root. It uses synthetic Observation codes, embedded R4 definitions and no
+terminology server.
+
+```sh
+cargo run --locked -p fml-engine --no-default-features --example translate
+```
+
+To use the published 0.2.8 crates, copy the example into `src/main.rs` and
+use the dependencies from the Patient example above with one change. Set
+`fml-engine = { version = "=0.2.8", default-features = false }`. The map
+uses no FHIRPath expressions. Replace `Arc::new(compiled.map)` with
+`compiled.map`, remove the `Arc` import and replace each `transform_shared`
+call with `transform`.
+
+The example reuses a compiled map and a `ConceptMapSet`. Only the first
+Observation goes to standard output. The other two demonstrate why callers
+should inspect both the returned `Result` and `Transformed::warnings`.
+
+| Input | Mapping | Default outcome |
+| --- | --- | --- |
+| A | One equivalent target | The output contains the shared code `test-a`. |
+| B | Explicit R4 `unmatched` | The rule fails because no target is usable. |
+| C | Absent from the map, no fallback | The rule omits the value and records a warning. The partial Observation lacks its required code. |
+
+An explicit R5 `noMap`, multiple usable targets or only narrower targets
+also cause an error by default. With `with_lenient_translations(true)`, the
+engine records a warning and leaves the target unset when no coding yields
+a translation. Check required fields before passing partial results on.
+
+To investigate the cross-version corpus after running `scripts/fetch-corpus.sh`,
+use the following command. The detailed log includes filenames and source
+codes. Use public examples or synthetic data.
+
+```sh
+FML_XVER_DETAILS=1 cargo test --locked -p fml-engine --features fhirpath --test cross_version r4_examples_to_r5 -- --nocapture
+```
+
+The corpus test checks a minimum conversion count. It also reports missing
+maps, failures, omitted values and differences from the R5 examples. A
+successful transform alone does not establish that the output is complete.
+
+### Reuse large ConceptMaps
+
+For repeated translations in this checkout, keep one engine and reuse the
+same compiled map with `transform_shared`. A `ConceptMapSet` already returns
+shared maps. A custom `ConceptMapResolver` can do the same by returning an
+`Arc::clone` of its existing value for each lookup.
+
+After repeated scans of a large group, the engine builds a bounded index of
+code positions. It still checks the exact code, preserves the first matching
+element and applies the original group order. Small groups and standalone
+`translate` calls keep scanning directly.
+
+The index holds weak references. If you edit a shared map, use
+`Arc::make_mut` or replace the `Arc`. A replacement gets a fresh index even
+when the canonical URL stays the same. This cache does not store input
+resources or answers from an external terminology service.
+
+## Batch processing
+
+In this checkout, store the compiled map in an `Arc<StructureMap>` and call
+`transform_shared` for each record to avoid a deep copy of the map. For
+published 0.2.8, use `transform` as described above.
+
+```rust,ignore
+let map = std::sync::Arc::new(compiled.map);
+let provider = FhirPathExpressions::new(Release::R4).await?;
+let engine = Engine::new(&definitions, &provider);
+for source in &records {
+    let result = engine.transform_shared(&map, source).await?;
+    consume(result);
+}
+```
+
+Reuse an engine only while definitions, imports and evaluator permissions are
+unchanged. The engine caches syntax for up to 256 short expressions. Each
+evaluation binds variables from the current record and rule scope.
+
+For maps with wildcard imports, populate the `MapSet` once before creating
+the engine. Reusing the engine lets it reuse imported group lookups by name
+and type across records. Template-specific dispatch still checks each source
+element carrying a `templateId`, so two elements of the same type can select
+different groups.
+
+The [batch example](examples/batch.rs) alternates two synthetic Patients and
+checks every result, including primitive metadata and the absence of a filtered
+name. The default host handles one predicate. The `full` and `vars` cases use
+the embedded R4 model and FHIRPath. The latter references both a HumanName
+and its parent Patient. Run from the workspace root.
+
+```sh
+cargo run --release -p fml-engine --no-default-features --example batch -- 40000 host
+cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 full
+cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 vars
+```
+
+After warmup, the example counts allocation and reallocation requests on the
+evaluation thread over 100 transforms. Requested bytes include the full new
+size of each reallocation. This measures allocator traffic, not peak memory.
+Timing uses a separate loop with counting disabled and output checks enabled.
 
 ## FHIR server access
 

@@ -196,7 +196,7 @@ group CopyName(source src, target tgt) {
     .map;
     let mut maps = MapSet::new();
     maps.add(library);
-    let main = fml_model::compile(
+    let mut main = fml_model::compile(
         r#"/// url = 'http://example.org/StructureMap/main'
 /// name = 'main'
 uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
@@ -210,18 +210,20 @@ group Main(source src : Patient, target tgt : Patient) {
     )
     .map;
     let definitions = CoreDefinitions::new(Release::R5);
-    let result = Engine::new(&definitions, NoExpressions)
-        .with_maps(&maps)
-        .transform(
-            &main,
-            &json!({ "resourceType": "Patient", "name": [{ "family": "X", "given": ["Y"] }] }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        result.target,
-        json!({ "resourceType": "Patient", "name": [{ "family": "X" }] })
-    );
+    let engine = Engine::new(&definitions, NoExpressions).with_maps(&maps);
+    let patient = json!({ "resourceType": "Patient", "name": [{ "family": "X", "given": ["Y"] }] });
+    let expected = json!({ "resourceType": "Patient", "name": [{ "family": "X" }] });
+    let result = engine.transform(&main, &patient).await.unwrap();
+    assert_eq!(result.target, expected);
+
+    // The same canonical URL may be run again with a different set of imports.
+    // Neither a successful lookup nor a miss should leak across those maps.
+    let imports = std::mem::take(&mut main.import);
+    let error = engine.transform(&main, &patient).await.unwrap_err();
+    assert!(error.to_string().contains("no group `CopyName`"), "{error}");
+    main.import = imports;
+    let result = engine.transform(&main, &patient).await.unwrap();
+    assert_eq!(result.target, expected);
 }
 
 #[tokio::test]
@@ -352,6 +354,40 @@ async fn traces_follow_the_stack_rules() {
             .any(|e| e.position == "StructureMap.group[1].rule[0].target[0]")
     );
 
+    let nested = fml_model::compile(&format!(
+        r#"{HEADER}
+group Main(source src : Patient, target tgt : Basic) {{
+  src.name as n -> tgt.extension as e then {{
+    n.family as f -> e.url = f;
+  }} "nested";
+  src.id as id -> tgt.id = id;
+}}
+"#
+    ));
+    assert!(!nested.has_errors(), "{:?}", nested.diagnostics);
+    let trace = engine
+        .transform(&nested.map, &source)
+        .await
+        .unwrap()
+        .trace
+        .unwrap();
+    let rules: Vec<_> = trace
+        .events
+        .iter()
+        .filter(|event| event.phase == Phase::Enter)
+        .map(|event| event.position.as_str())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "StructureMap.group[0]",
+            "StructureMap.group[0].rule[0]",
+            "StructureMap.group[0].rule[0].rule[0]",
+            "StructureMap.group[0].rule[0].rule[0]",
+            "StructureMap.group[0].rule[1]",
+        ]
+    );
+
     // On an error the trace stops where evaluation stopped, without closing open scopes.
     let broken = fml_model::compile(&format!(
         "{HEADER}\ngroup Main(source src : Patient, target tgt : Basic) {{\n  src.name as n -> tgt.nope = n \"bad\";\n}}\n"
@@ -455,6 +491,57 @@ group Main(source src : Patient, target tgt : Patient) {
 }
 
 #[tokio::test]
+async fn repeated_contained_translations_keep_case_and_result_shape() {
+    let compiled = fml_model::compile(&format!(
+        r#"{HEADER}
+group Main(source src : Patient, target tgt : Basic) {{
+  src.gender as g -> tgt.code = translate(g, '#genders', 'CodeableConcept');
+  src.gender as g -> tgt.id = translate(g, '#genders', 'code');
+}}"#
+    ));
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let mut map = compiled.map;
+    map.contained.push(json!({
+        "resourceType":"ConceptMap", "id":"genders",
+        "group":[{"target":"http://example.org/out|1","element":[
+            {"code":"female","target":[{"code":"F","display":"Female"}]},
+            {"code":"male","target":[{"code":"M"}]},
+            {"code":"unknown","noMap":true}
+        ]}]
+    }));
+    let map = std::sync::Arc::new(map);
+    let definitions = CoreDefinitions::new(Release::R4);
+    let engine = Engine::new(&definitions, NoExpressions);
+    for (gender, coding) in [
+        (
+            "female",
+            json!({"system":"http://example.org/out","code":"F","display":"Female"}),
+        ),
+        (
+            "male",
+            json!({"system":"http://example.org/out","code":"M"}),
+        ),
+    ] {
+        let patient = json!({"resourceType":"Patient","gender":gender});
+        let result = engine.transform_shared(&map, &patient).await.unwrap();
+        assert!(result.warnings.is_empty());
+        assert_eq!(result.target["id"], coding["code"]);
+        assert_eq!(result.target["code"]["coding"], json!([coding]));
+    }
+    let patient = json!({"resourceType":"Patient","gender":"unknown"});
+    let error = engine.transform_shared(&map, &patient).await.unwrap_err();
+    assert!(error.message.contains("noMap = true"), "{error}");
+    let result = engine
+        .with_lenient_translations(true)
+        .transform_shared(&map, &patient)
+        .await
+        .unwrap();
+    assert_eq!(result.warnings.len(), 2);
+    assert!(result.warnings.iter().all(|w| w.contains("noMap = true")));
+    assert_eq!(result.target, json!({"resourceType":"Basic"}));
+}
+
+#[tokio::test]
 async fn translations_without_a_usable_target_fail_or_are_left_out() {
     let map = r#"uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
 uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
@@ -483,4 +570,178 @@ group Main(source src : Patient, target tgt : Patient) {
         .unwrap();
     assert_eq!(lenient.target, json!({ "resourceType": "Patient" }));
     assert_eq!(lenient.warnings.len(), 1, "{:?}", lenient.warnings);
+}
+
+#[tokio::test]
+async fn endpoint_profile_keeps_repeated_identifiers_and_single_payload_array() {
+    // Reduced from the NDH Plan-Net Endpoint mapping in scripts/real-maps.
+    let mut definitions = fml_check::PackageDefinitions::new(CoreDefinitions::new(Release::R4));
+    definitions
+        .add(&json!({
+            "resourceType": "StructureDefinition",
+            "url": "http://example.org/StructureDefinition/profile",
+            "name": "EndpointProfile", "status": "active", "kind": "resource",
+            "abstract": false, "type": "Endpoint", "derivation": "constraint",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Endpoint",
+            "differential": {"element": [
+                {"id": "Endpoint", "path": "Endpoint"},
+                {"id": "Endpoint.identifier", "path": "Endpoint.identifier", "min": 1},
+                {"id": "Endpoint.payloadType", "path": "Endpoint.payloadType", "max": "1"}
+            ]}
+        }))
+        .unwrap();
+    let compiled = fml_model::compile(
+        r#"
+uses "http://hl7.org/fhir/StructureDefinition/Endpoint" alias Endpoint as source
+uses "http://example.org/StructureDefinition/profile" alias Profile as target
+group Main(source src : Endpoint, target tgt : Profile) {
+  src.identifier as i -> tgt.identifier = i;
+  src.payloadType as p -> tgt.payloadType = p;
+}
+"#,
+    );
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let source = json!({
+        "resourceType": "Endpoint",
+        "identifier": [{"value":"123"}, {"value":"456"}],
+        "payloadType": [{"text":"FHIR resources"}]
+    });
+    let result = Engine::new(&definitions, NoExpressions)
+        .transform(&compiled.map, &source)
+        .await
+        .unwrap();
+    assert_eq!(result.target, source);
+}
+
+#[tokio::test]
+async fn shared_map_keeps_record_scope_and_sparse_metadata() {
+    let compiled = fml_model::compile(
+        r#"
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+group Main(source src : Patient, target tgt : Patient) {
+  src.name as n -> tgt.name = n;
+}
+"#,
+    );
+    assert!(!compiled.has_errors());
+    let map = std::sync::Arc::new(compiled.map);
+    let definitions = CoreDefinitions::new(Release::R4);
+    let engine = Engine::new(&definitions, NoExpressions);
+    for name in [
+        json!({"given":["A",null,"B"],"_given":[null,{"id":"mid"},null]}),
+        json!({"_given":[{"id":"no-value"}]}),
+        json!({"given":["C"]}),
+    ] {
+        let source = json!({"resourceType":"Patient","name":[name]});
+        let result = engine.transform_shared(&map, &source).await.unwrap();
+        assert_eq!(result.target, source);
+        assert!(result.produced.is_empty());
+        assert_eq!(
+            engine.transform(&map, &source).await.unwrap().target,
+            source
+        );
+    }
+}
+
+#[tokio::test]
+async fn shadow_fields_keep_their_own_metadata_in_definition_order() {
+    let map = r#"
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+group Main(source src : Patient, target tgt : Patient) {
+  src.name as n -> tgt.name = n;
+}
+"#;
+    // Both an already ordered and an out-of-order input must serialize identically.
+    let ordered = json!({
+        "use":"official", "family":"Sample", "_family":{"id":"family-id"},
+        "given":["A", null], "_given":[null, {"id":"given-id"}],
+        "_prefix":[{"id":"prefix-id"}]
+    });
+    let reversed = json!({
+        "_prefix":[{"id":"prefix-id"}], "_given":[null, {"id":"given-id"}],
+        "given":["A", null], "_family":{"id":"family-id"},
+        "family":"Sample", "use":"official"
+    });
+    for name in [ordered.clone(), reversed] {
+        let output = run(map, json!({"resourceType":"Patient", "name":[name]}))
+            .await
+            .unwrap();
+        assert_eq!(output["name"][0].to_string(), ordered.to_string());
+    }
+}
+
+#[tokio::test]
+async fn repeated_ordinary_copies_do_not_rescan_template_imports() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Imports(AtomicUsize);
+    impl fml_engine::MapResolver for Imports {
+        fn resolve(&self, _: &str) -> Vec<Arc<fml_model::StructureMap>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            vec![]
+        }
+    }
+
+    let compiled = fml_model::compile(
+        r#"
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+imports "http://example.org/StructureMap/*"
+group Main(source src : Patient, target tgt : Patient) {
+  src.name -> tgt.name;
+}
+"#,
+    );
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let map = Arc::new(compiled.map);
+    let imports = Imports::default();
+    let definitions = CoreDefinitions::new(Release::R4);
+    let engine = Engine::new(&definitions, NoExpressions).with_maps(&imports);
+    let patient = json!({"resourceType":"Patient","name":[{"family":"Example"}]});
+    let first = engine.transform_shared(&map, &patient).await.unwrap();
+    assert_eq!(first.target, patient);
+    let warm = imports.0.load(Ordering::Relaxed);
+    assert!(warm > 0, "the default type lookup must still check imports");
+    let second = engine.transform_shared(&map, &patient).await.unwrap();
+    assert_eq!(second.target, patient);
+    assert_eq!(imports.0.load(Ordering::Relaxed), warm);
+}
+
+#[tokio::test]
+async fn later_sources_keep_their_binding_and_skip_empty_matches() {
+    let map = r#"
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+group Main(source src : Patient, target tgt : Patient) {
+  src.name as n, n.family as f, n.given as g -> tgt.name as out, out.family = f, out.given = g "pairs";
+  src.name.prefix as p -> tgt.contact.name.prefix = p "prefix";
+}
+"#;
+    let input = json!({
+        "resourceType": "Patient",
+        "name": [
+            {"family":"Doe", "given":["A","B"]},
+            {"family":"Skip"},
+            {"given":["No family"]},
+            {"family":"Lee", "given":["C"], "prefix":["Dr"]}
+        ]
+    });
+    assert_eq!(
+        run(map, input).await.unwrap(),
+        json!({
+            "resourceType":"Patient",
+            "name":[
+                {"family":"Doe", "given":["A"]},
+                {"family":"Doe", "given":["B"]},
+                {"family":"Lee", "given":["C"]}
+            ],
+            "contact":[{"name":{"prefix":["Dr"]}}]
+        })
+    );
 }

@@ -143,45 +143,77 @@ pub fn type_url(code: &str, context_url: &str) -> String {
     if code.contains("://") || code.starts_with("urn:") {
         return code.to_owned();
     }
-    match versioned_core(context_url) {
-        Some(prefix) => format!("{prefix}/StructureDefinition/{code}"),
-        None => format!("http://hl7.org/fhir/StructureDefinition/{code}"),
-    }
+    let prefix = versioned_core(context_url).unwrap_or("http://hl7.org/fhir");
+    [prefix, "/StructureDefinition/", code].concat()
 }
 
 /// `http://hl7.org/fhir/4.0` for a structure URL of a version-specific core release.
 pub fn versioned_core(url: &str) -> Option<&str> {
-    let url = url.split('|').next().unwrap_or(url);
-    let version = url
-        .strip_prefix("http://hl7.org/fhir/")?
-        .split_once("/StructureDefinition/")?
-        .0;
-    let is_version = !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.');
-    is_version.then(|| &url[.."http://hl7.org/fhir/".len() + version.len()])
+    const CORE: &str = "http://hl7.org/fhir/";
+    // Only the first path segment can be the release. A canonical
+    // |version suffix after the structure name cannot affect it.
+    let (version, rest) = url.strip_prefix(CORE)?.split_once('/')?;
+    let is_version = rest.starts_with("StructureDefinition/")
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    is_version.then(|| &url[..CORE.len() + version.len()])
 }
 
 /// FHIR primitive type codes that are also FHIRPath System types under another name.
 pub fn same_primitive(a: &str, b: &str) -> bool {
-    let system = |code: &str| -> String {
+    fn system(code: &str) -> &str {
         match code {
             "String" | "string" | "code" | "id" | "markdown" | "uri" | "url" | "canonical"
-            | "oid" | "uuid" | "base64Binary" | "xhtml" => "String".into(),
-            "Integer" | "integer" | "positiveInt" | "unsignedInt" => "Integer".into(),
-            "Integer64" | "integer64" => "Long".into(),
-            "Decimal" | "decimal" => "Decimal".into(),
-            "Boolean" | "boolean" => "Boolean".into(),
-            "Date" | "date" => "Date".into(),
-            "DateTime" | "dateTime" | "instant" => "DateTime".into(),
-            "Time" | "time" => "Time".into(),
-            other => other.into(),
+            | "oid" | "uuid" | "base64Binary" | "xhtml" => "String",
+            "Integer" | "integer" | "positiveInt" | "unsignedInt" => "Integer",
+            "Integer64" | "integer64" => "Long",
+            "Decimal" | "decimal" => "Decimal",
+            "Boolean" | "boolean" => "Boolean",
+            "Date" | "date" => "Date",
+            "DateTime" | "dateTime" | "instant" => "DateTime",
+            "Time" | "time" => "Time",
+            other => other,
         }
-    };
+    }
     system(a) == system(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_core_only_accepts_an_immediate_release() {
+        let prefix = "http://hl7.org/fhir/";
+        for tail in [
+            "StructureDefinition/4.0",
+            "4.0/other/StructureDefinition/Patient",
+            "4.0/StructureDefinitionExtra/Patient",
+            "4.0|5.0/StructureDefinition/Patient",
+            "us/core/StructureDefinition/Patient",
+            "/StructureDefinition/Patient",
+        ] {
+            assert_eq!(versioned_core(&format!("{prefix}{tail}")), None, "{tail}");
+        }
+        let url = "http://hl7.org/fhir/4.3/StructureDefinition/Patient|4.3.0";
+        assert_eq!(versioned_core(url), Some("http://hl7.org/fhir/4.3"));
+    }
+
+    #[test]
+    fn primitive_equivalence_preserves_system_aliases_and_unknown_names() {
+        for (a, b) in [
+            ("id", "String"),
+            ("positiveInt", "Integer"),
+            ("integer64", "Long"),
+            ("instant", "dateTime"),
+            ("Custom", "Custom"),
+        ] {
+            assert!(same_primitive(a, b));
+            assert!(same_primitive(b, a));
+        }
+        assert!(!same_primitive("integer", "integer64"));
+        assert!(!same_primitive("Custom", "custom"));
+    }
 
     #[test]
     fn type_codes_resolve_in_the_release_of_the_structure() {

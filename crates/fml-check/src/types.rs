@@ -134,7 +134,8 @@ impl<'a> Types<'a> {
             return Lookup::Unknown;
         };
         if let Some(element) = node.children.get(name) {
-            let mut element_path = path.clone();
+            let mut element_path = Vec::with_capacity(path.len() + 1);
+            element_path.extend_from_slice(path);
             element_path.push(name.to_owned());
             return Lookup::Found(Box::new(ElementRef {
                 name: name.to_owned(),
@@ -170,7 +171,8 @@ impl<'a> Types<'a> {
         let mut children: Vec<(&String, &Element)> = node.children.iter().collect();
         children.sort_by_key(|(_, element)| element.index);
         for (name, element) in children {
-            let mut element_path = path.clone();
+            let mut element_path = Vec::with_capacity(path.len() + 1);
+            element_path.extend_from_slice(path);
             element_path.push(name.clone());
             found.push(ElementRef {
                 name: name.clone(),
@@ -311,11 +313,11 @@ impl<'a> Types<'a> {
             };
         }
         let code = match (chosen, element.element.types.as_slice()) {
-            (Some(chosen), _) => chosen.to_owned(),
-            (None, [single]) => single.clone(),
+            (Some(chosen), _) => chosen,
+            (None, [single]) => single.as_str(),
             _ => return Type::Unknown,
         };
-        self.structure(&type_url(&code, &element.owner.url))
+        self.structure(&type_url(code, &element.owner.url))
     }
 
     /// The type `name` names for a value of `element`: one of the element's types, by structure
@@ -367,9 +369,11 @@ impl<'a> Types<'a> {
     /// element of type `Resource`).
     pub fn is_one_of(&self, chosen: &str, types: &[String], context: &str) -> bool {
         let matches = |name: &str| {
-            types
-                .iter()
-                .any(|t| same_primitive(t, name) || t == name || t.ends_with(&format!("/{name}")))
+            types.iter().any(|t| {
+                same_primitive(t, name)
+                    || t.strip_suffix(name)
+                        .is_some_and(|prefix| prefix.ends_with('/'))
+            })
         };
         if matches(chosen) {
             return true;

@@ -20,6 +20,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Verify reused maps with embedded FHIRPath and variables
+        run: cargo run --locked -p fml-engine --features fhirpath --example batch -- 20 vars
+      - name: Verify local ConceptMap success, errors and omissions
+        run: cargo run --locked -p fml-engine --no-default-features --example translate
+      - name: Verify batch transforms with a host evaluator
+        run: cargo run --locked -p fml-engine --no-default-features --example batch -- 20
 
   corpus:
     runs-on: ubuntu-latest

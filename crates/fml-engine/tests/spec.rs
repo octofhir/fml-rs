@@ -84,7 +84,7 @@ async fn source_cardinality_outside_its_range_is_an_error() {
 #[tokio::test]
 async fn evaluate_with_several_values_makes_one_target_each() {
     let body = r#"group Main(source src : Patient, target tgt : Patient) {
-  src.name as n -> tgt.name as t, t.given = (n.given.upper()) "given";
+  src.name as n -> tgt.name as t, t.given = (n.given.select(upper())) "given";
 }
 "#;
     assert_eq!(

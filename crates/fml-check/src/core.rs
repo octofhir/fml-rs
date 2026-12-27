@@ -50,12 +50,14 @@ impl Release {
     }
 }
 
+// A structure retains its canonical URL and the corresponding base URL.
+// An explicit release and the default can name the same release with different
+// URL prefixes. Only the optional |version suffix is irrelevant here.
+type Cache = HashMap<String, Option<Arc<Structure>>>;
+
 /// The core definitions of every embedded release. Unversioned core URLs
 /// (`http://hl7.org/fhir/StructureDefinition/Patient`) resolve in the default release;
 /// version-specific ones (`http://hl7.org/fhir/4.0/StructureDefinition/Patient`) in theirs.
-/// Converted structures by release and type name; `None` remembers a missing one.
-type Cache = HashMap<(Release, String), Option<Arc<Structure>>>;
-
 #[derive(Debug)]
 pub struct CoreDefinitions {
     default: Release,
@@ -72,19 +74,18 @@ impl CoreDefinitions {
 
     /// The release and type name a core URL refers to. `Err(())` for a core URL of a release
     /// without definitions; `Ok(None)` for URLs outside the core namespace.
-    fn locate(&self, url: &str) -> Result<Option<(Release, String)>, ()> {
-        let url = url.split('|').next().unwrap_or(url);
+    fn locate<'a>(&self, url: &'a str) -> Result<Option<(Release, &'a str)>, ()> {
         let Some(rest) = url.strip_prefix("http://hl7.org/fhir/") else {
             return Ok(None);
         };
         if let Some(name) = rest.strip_prefix("StructureDefinition/") {
-            return Ok(Some((self.default, name.to_owned())));
+            return Ok(Some((self.default, name)));
         }
         let Some((version, name)) = rest.split_once("/StructureDefinition/") else {
             return Ok(None);
         };
         match Release::from_url_version(version) {
-            Some(release) => Ok(Some((release, name.to_owned()))),
+            Some(release) => Ok(Some((release, name))),
             None => Err(()),
         }
     }
@@ -92,17 +93,20 @@ impl CoreDefinitions {
 
 impl Definitions for CoreDefinitions {
     fn structure(&self, url: &str) -> Option<Arc<Structure>> {
-        let (release, name) = self.locate(url).ok()??;
+        let url = url.split_once('|').map_or(url, |(canonical, _)| canonical);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .entry((release, name.clone()))
-            .or_insert_with(|| {
-                get_schema(release.version(), &name).map(|schema| Arc::new(convert(schema, url)))
-            })
-            .clone()
+        if let Some(found) = cache.get(url) {
+            return found.clone();
+        }
+        let (release, name) = self.locate(url).ok()??;
+        let found =
+            get_schema(release.version(), name).map(|schema| Arc::new(convert(schema, url)));
+        cache.insert(url.to_owned(), found.clone());
+        found
     }
 
     fn covers(&self, url: &str) -> bool {
+        let url = url.split_once('|').map_or(url, |(canonical, _)| canonical);
         matches!(self.locate(url), Ok(Some(_)))
     }
 }
@@ -222,6 +226,26 @@ mod tests {
         assert!(!core.covers("http://hl7.org/fhir/3.0/StructureDefinition/Patient"));
         assert!(core.covers("http://hl7.org/fhir/StructureDefinition/Nonexistent"));
         assert!(!core.covers("http://example.org/StructureDefinition/Custom"));
+    }
+
+    #[test]
+    fn default_and_explicit_release_keep_their_own_base_urls_in_either_order() {
+        let plain = "http://hl7.org/fhir";
+        let explicit = "http://hl7.org/fhir/5.0";
+        for order in [[plain, explicit], [explicit, plain]] {
+            let core = CoreDefinitions::new(Release::R5);
+            for prefix in order {
+                let url = format!("{prefix}/StructureDefinition/Patient");
+                let patient = core.structure(&url).unwrap();
+                assert_eq!(patient.url, url);
+                assert_eq!(
+                    patient.base.as_deref().unwrap(),
+                    format!("{prefix}/StructureDefinition/DomainResource")
+                );
+                let pinned = core.structure(&format!("{url}|5.0.0")).unwrap();
+                assert!(Arc::ptr_eq(&patient, &pinned));
+            }
+        }
     }
 
     #[test]

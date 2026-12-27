@@ -43,7 +43,7 @@ struct Property {
     /// value naming its type in `@type`.
     typed: bool,
     /// The element's own type, when it has one: a value of another type (a subtype) names it.
-    declared: Option<String>,
+    declared: Type,
     many: bool,
     /// Position in the definition, for writing elements in order.
     index: Option<usize>,
@@ -210,8 +210,12 @@ impl Tree {
             resource: is_resource || ty.is_resource(),
             ty: ty.clone(),
             type_name: resource_type,
-            data: Data::Complex(Vec::new()),
+            data: Data::Complex(Vec::with_capacity(object.len())),
         });
+        // Most objects have no shadow properties. Reuse one lookup buffer
+        // for objects that do, without scanning for every field.
+        let has_metadata = object.keys().any(|key| key.starts_with('_'));
+        let mut shadow = String::new();
         for (key, value) in object {
             if key == TYPE_KEY {
                 continue;
@@ -224,12 +228,8 @@ impl Tree {
             // `_name` without `name`: a primitive that has only an id or extensions.
             if let Some(base) = key.strip_prefix('_') {
                 let (slot, child_ty, _) = self.slot_for_key(&ty, base, types);
-                let elements: Vec<&Value> = match value {
-                    Value::Array(items) => items.iter().collect(),
-                    single => vec![single],
-                };
-                let children: Vec<NodeId> = elements
-                    .into_iter()
+                let children: Vec<NodeId> = items(value)
+                    .iter()
                     .map(|element| {
                         let child = self.primitive(Value::Null, child_ty.clone(), None);
                         self.load_primitive_element(child, element, types);
@@ -241,7 +241,7 @@ impl Tree {
                     name: slot.name,
                     choice: slot.choice,
                     typed: slot.typed,
-                    declared: declared_key(&slot.ty),
+                    declared: slot.ty,
                     many,
                     index: slot.index,
                     values: children,
@@ -249,10 +249,7 @@ impl Tree {
                 continue;
             }
             let (slot, child_ty, element) = self.slot_for_key(&ty, key, types);
-            let values: Vec<&Value> = match value {
-                Value::Array(items) => items.iter().collect(),
-                single => vec![single],
-            };
+            let values = items(value);
             let mut children = Vec::with_capacity(values.len());
             for item in values {
                 // A value that names its type (`@type`) has that type.
@@ -266,13 +263,14 @@ impl Tree {
                 children.push(self.load(item, item_ty, types));
             }
             // The primitives' `id` and `extension`, from the `_name` sibling.
-            if let Some(elements) = object.get(&format!("_{key}")) {
-                let elements: Vec<&Value> = match elements {
-                    Value::Array(items) => items.iter().collect(),
-                    single => vec![single],
-                };
-                for (&child, element) in children.iter().zip(elements) {
-                    self.load_primitive_element(child, element, types);
+            if has_metadata {
+                shadow.clear();
+                shadow.push('_');
+                shadow.push_str(key);
+                if let Some(elements) = object.get(&shadow) {
+                    for (&child, element) in children.iter().zip(items(elements)) {
+                        self.load_primitive_element(child, element, types);
+                    }
                 }
             }
             let many = slot.many || value.is_array();
@@ -280,7 +278,7 @@ impl Tree {
                 name: slot.name,
                 choice: slot.choice,
                 typed: slot.typed,
-                declared: declared_key(&slot.ty),
+                declared: slot.ty,
                 many,
                 index: slot.index,
                 values: children,
@@ -398,14 +396,14 @@ impl Tree {
 
     /// The element `name` of `id`, as the definitions describe it.
     fn slot(&self, id: NodeId, name: &str, types: &Types<'_>) -> Result<Slot, String> {
-        let ty = self.ty(id).clone();
-        match types.lookup(&ty, name) {
+        let ty = self.ty(id);
+        match types.lookup(ty, name) {
             Lookup::Found(found) => Ok(Slot {
                 name: name.to_owned(),
                 choice: !found.element.choices.is_empty(),
                 typed: found.element.is_polymorphic(),
                 many: found.element.array,
-                index: element_order(&ty, &found, types),
+                index: element_order(ty, &found, types),
                 ty: types.element_type(&found, None),
             }),
             Lookup::Missing => Err(format!("`{}` has no element `{name}`", ty.display())),
@@ -496,7 +494,7 @@ impl Tree {
         match properties.iter_mut().find(|p| p.name == slot.name) {
             Some(property) => property.values.push(child),
             None => properties.push(Property {
-                declared: declared_key(&slot.ty),
+                declared: slot.ty,
                 name: slot.name,
                 choice: slot.choice,
                 typed: slot.typed,
@@ -538,27 +536,16 @@ impl Tree {
 
     /// A copy of the subtree at `id`.
     pub fn deep_copy(&mut self, id: NodeId) -> NodeId {
-        let node = self.nodes[id.0].clone();
-        let copy_properties = |properties: Vec<Property>, tree: &mut Self| -> Vec<Property> {
-            properties
-                .into_iter()
-                .map(|property| Property {
-                    values: property
-                        .values
-                        .iter()
-                        .map(|&value| tree.deep_copy(value))
-                        .collect(),
-                    ..property
-                })
-                .collect()
+        let mut node = self.nodes[id.0].clone();
+        let properties = match &mut node.data {
+            Data::Primitive(_, properties) | Data::Complex(properties) => properties,
         };
-        let data = match node.data {
-            Data::Primitive(value, properties) => {
-                Data::Primitive(value, copy_properties(properties, self))
+        for property in properties {
+            for child in &mut property.values {
+                *child = self.deep_copy(*child);
             }
-            Data::Complex(properties) => Data::Complex(copy_properties(properties, self)),
-        };
-        self.push(Node { data, ..node })
+        }
+        self.push(node)
     }
 
     /// Sets a primitive child, such as a resource's `id`.
@@ -621,9 +608,19 @@ impl Tree {
         let Value::Object(object) = json else {
             return;
         };
-        let differs = property.declared.as_ref().is_some_and(|declared| {
-            !matches!(node.ty, Type::Unknown) && *declared != node.ty.key()
-        });
+        let differs = match (&property.declared, &node.ty) {
+            (
+                Type::Node {
+                    structure: declared,
+                    path: expected,
+                },
+                Type::Node {
+                    structure: actual,
+                    path,
+                },
+            ) => declared.url != actual.url || expected != path,
+            _ => false,
+        };
         if !(property.typed || differs) {
             return;
         }
@@ -649,10 +646,23 @@ impl Tree {
     }
 
     fn write_properties(&self, properties: &[Property], object: &mut Map<String, Value>) {
-        let mut ordered: Vec<&Property> = properties.iter().collect();
-        ordered.sort_by_key(|p| p.index.unwrap_or(usize::MAX));
-        for property in ordered {
-            let values: Vec<(NodeId, Value, Option<Value>)> = property
+        let order = |p: &Property| p.index.unwrap_or(usize::MAX);
+        if properties.is_sorted_by_key(order) {
+            self.write_ordered(properties.iter(), object);
+        } else {
+            let mut ordered: Vec<_> = properties.iter().collect();
+            ordered.sort_by_key(|p| order(p));
+            self.write_ordered(ordered.into_iter(), object);
+        }
+    }
+
+    fn write_ordered<'a>(
+        &self,
+        properties: impl Iterator<Item = &'a Property>,
+        object: &mut Map<String, Value>,
+    ) {
+        for property in properties {
+            let mut values = property
                 .values
                 .iter()
                 .map(|&value| {
@@ -662,17 +672,14 @@ impl Tree {
                     }
                     (value, json, self.primitive_element(value))
                 })
-                .filter(|(_, json, element)| !is_empty(json) || element.is_some())
-                .collect();
-            if values.is_empty() {
-                continue;
-            }
+                .filter(|(_, json, element)| !is_empty(json) || element.is_some());
             let mut put = |key: String, json: Value, element: Option<Value>| {
+                let metadata = element.map(|e| (format!("_{key}"), e));
                 if !json.is_null() {
-                    object.insert(key.clone(), json);
+                    object.insert(key, json);
                 }
-                if let Some(element) = element {
-                    object.insert(format!("_{key}"), element);
+                if let Some((key, value)) = metadata {
+                    object.insert(key, value);
                 }
             };
             if property.choice {
@@ -684,20 +691,33 @@ impl Tree {
                     put(format!("{}{suffix}", property.name), json, element);
                 }
             } else if property.many {
-                let any_element = values.iter().any(|(_, _, e)| e.is_some());
-                let any_value = values.iter().any(|(_, json, _)| !json.is_null());
-                let (jsons, elements): (Vec<Value>, Vec<Value>) = values
-                    .into_iter()
-                    .map(|(_, json, element)| (json, element.unwrap_or(Value::Null)))
-                    .unzip();
-                if any_value {
+                // Allocate each parallel array only when its first non-null
+                // value is present. Preserve the indices of extension-only items.
+                let mut jsons = Vec::new();
+                let mut elements = Vec::new();
+                for (index, (_, json, element)) in values.enumerate() {
+                    if !json.is_null() || !jsons.is_empty() {
+                        if jsons.is_empty() {
+                            jsons.reserve(property.values.len());
+                            jsons.resize(index, Value::Null);
+                        }
+                        jsons.push(json);
+                    }
+                    if element.is_some() || !elements.is_empty() {
+                        if elements.is_empty() {
+                            elements.reserve(property.values.len());
+                            elements.resize(index, Value::Null);
+                        }
+                        elements.push(element.unwrap_or(Value::Null));
+                    }
+                }
+                if !jsons.is_empty() {
                     object.insert(property.name.clone(), Value::Array(jsons));
                 }
-                if any_element {
+                if !elements.is_empty() {
                     object.insert(format!("_{}", property.name), Value::Array(elements));
                 }
-            } else {
-                let (_, json, element) = values.into_iter().last().expect("not empty");
+            } else if let Some((_, json, element)) = values.next_back() {
                 put(property.name.clone(), json, element);
             }
         }
@@ -730,11 +750,11 @@ fn element_order(ty: &Type, found: &fml_check::ElementRef, types: &Types<'_>) ->
     Some((64 - depth.min(63)) * 1_000_000 + index)
 }
 
-/// The key of a slot's type, when it is known.
-fn declared_key(ty: &Type) -> Option<String> {
-    match ty {
-        Type::Unknown => None,
-        known => Some(known.key()),
+/// Borrow scalar and repeating fields through the same iterator.
+fn items(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(values) => values,
+        single => std::slice::from_ref(single),
     }
 }
 

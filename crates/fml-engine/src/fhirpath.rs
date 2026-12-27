@@ -81,9 +81,9 @@ impl FhirPathExpressions {
         })
     }
 
-    async fn collection(&self, item: &Item) -> Result<Collection, String> {
+    async fn collection(&self, item: Item) -> Result<Collection, String> {
         Collection::from_json_typed_arc(
-            Arc::new(item.json.clone()),
+            Arc::new(item.json),
             item.type_name.as_deref(),
             Some(self.provider.clone()),
         )
@@ -98,6 +98,16 @@ impl Expressions for FhirPathExpressions {
         expression: &str,
         focus: Option<&Item>,
         variables: &[(String, Item)],
+    ) -> Result<Vec<Item>, String> {
+        self.evaluate_owned(expression, focus.cloned(), variables.to_vec())
+            .await
+    }
+
+    async fn evaluate_owned(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
     ) -> Result<Vec<Item>, String> {
         let input = match focus {
             Some(item) => self.collection(item).await?,
@@ -118,7 +128,7 @@ impl Expressions for FhirPathExpressions {
             } else {
                 FhirPathValue::collection(values)
             };
-            context.set_variable(name.clone(), value);
+            context.set_variable(name, value);
         }
         let result = self
             .engine
