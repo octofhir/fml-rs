@@ -207,6 +207,13 @@ cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 f
 cargo run --release -p fml-engine --features fhirpath --example batch -- 40000 vars
 ```
 
+Add a third argument to repeat each name in the two input records. For example,
+`batch -- 500 vars 50` alternates between 100 and 50 names. The filter checks
+the same source Patient ID for every candidate. Compare with `batch -- 500 full 50`
+to measure the cost of the outer variable. The embedded evaluator prepares
+outer values once per repeated `where` filter. Each candidate still has a fresh
+focus and each record gets its own bindings.
+
 After warmup, the example counts allocation and reallocation requests on the
 evaluation thread over 100 transforms. Requested bytes include the full new
 size of each reallocation. This measures allocator traffic, not peak memory.

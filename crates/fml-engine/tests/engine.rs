@@ -755,3 +755,48 @@ group Main(source src : Patient, target tgt : Patient) {
         })
     );
 }
+
+#[tokio::test]
+async fn a_custom_filter_stops_on_its_first_error_and_sees_each_alias() {
+    use fml_engine::{Expressions, Item};
+    use std::cell::Cell;
+    struct Host(Cell<usize>);
+    impl Expressions for Host {
+        async fn evaluate(
+            &self,
+            _: &str,
+            focus: Option<&Item>,
+            vars: &[(String, Item)],
+        ) -> Result<Vec<Item>, String> {
+            let call = self.0.get();
+            self.0.set(call + 1);
+            let binding = |name: &str| &vars.iter().find(|(key, _)| key == name).unwrap().1;
+            assert_eq!(binding("src").json["id"], "p1");
+            assert_eq!(focus, Some(binding("n")));
+            assert_eq!(binding("n").json["family"], ["A", "B"][call]);
+            if call == 1 {
+                return Err("stop at B".into());
+            }
+            Ok(vec![Item {
+                json: Value::Bool(true),
+                type_name: Some("boolean".into()),
+            }])
+        }
+    }
+    let compiled = fml_model::compile(&format!(
+        r#"{HEADER}
+group Main(source src : Patient, target tgt : Basic) {{
+  src.name as n where (n.family = src.id) -> tgt.id = 'filtered' "match";
+}}
+"#
+    ));
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let source = json!({"resourceType":"Patient","id":"p1","name":[{"family":"A"},{"family":"B"},{"family":"C"}]});
+    let host = Host(Cell::new(0));
+    let definitions = CoreDefinitions::new(Release::R5);
+    let result = Engine::new(&definitions, &host)
+        .transform(&compiled.map, &source)
+        .await;
+    assert!(result.unwrap_err().to_string().contains("stop at B"));
+    assert_eq!(host.0.get(), 2);
+}

@@ -454,3 +454,17 @@ async fn a_condition_can_mix_focus_alias_and_outer_variables() {
         json!([source["name"][0], source["name"][2]])
     );
 }
+
+#[tokio::test]
+async fn an_outer_variable_filter_without_a_bound_alias_uses_each_implicit_focus() {
+    let body = r#"group Main(source src : Patient, target tgt : Patient) {
+  src.name as n where (family = src.id) -> tgt.name = n "match";
+}
+"#;
+    let source = json!({"resourceType":"Patient","id":"Doe",
+        "name":[{"family":"Other"},{"family":"Doe"},{"family":"Last"}]});
+    assert_eq!(
+        run(body, source).await.unwrap()["name"],
+        json!([{"family":"Doe"}])
+    );
+}

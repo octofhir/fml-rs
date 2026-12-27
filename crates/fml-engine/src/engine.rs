@@ -1231,6 +1231,72 @@ impl<'a, X: Expressions> Engine<'a, X> {
 
     // ---- Sources ----------------------------------------------------------------------------
 
+    async fn filter_source(
+        &self,
+        run: &mut Run,
+        group: &GroupRef,
+        source: &Source,
+        condition: &str,
+        vars: &Vars,
+        items: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        let focus = |node| {
+            Some(ExpressionFocus {
+                node,
+                alias: source.variable.as_deref(),
+            })
+        };
+        // Only repeated reads of an outer binding benefit from sharing it.
+        // Custom evaluators continue to receive the original per-item calls.
+        #[cfg(feature = "fhirpath")]
+        if items.len() > 1
+            && let Some(provider) = self.expressions.as_fhirpath()
+            && self.expression_plan(condition).names.iter().any(|name| {
+                source.variable.as_deref() != Some(name.as_str()) && vars.value(name).is_some()
+            })
+        {
+            let ExpressionInputs {
+                bound,
+                focus,
+                mut variables,
+            } = self
+                .expression_inputs(run, group, condition, focus(items[0]), vars)
+                .await?;
+            let (first, alias) = match focus {
+                PreparedFocus::Independent(Some(item)) => (item, None),
+                PreparedFocus::Variable(index) => {
+                    let (name, item) = variables.remove(index);
+                    (item, Some(name))
+                }
+                PreparedFocus::Independent(None) => unreachable!("source filter has a focus"),
+            };
+            let candidates =
+                std::iter::once(first).chain(items[1..].iter().map(|&id| self.item(run, id)));
+            let mask = provider
+                .evaluate_filter(&bound, candidates, alias, variables)
+                .await
+                .map_err(|e| Error::new(format!("`{condition}`: {e}")))?;
+            debug_assert_eq!(mask.len(), items.len());
+            let mut mask = mask.into_iter();
+            items.retain(|_| mask.next().unwrap());
+
+            return Ok(());
+        }
+        let mut kept = 0;
+        for index in 0..items.len() {
+            let item = items[index];
+            if self
+                .evaluate_boolean(run, group, condition, focus(item), vars)
+                .await?
+            {
+                items[kept] = item;
+                kept += 1;
+            }
+        }
+        items.truncate(kept);
+        Ok(())
+    }
+
     async fn process_source(
         &self,
         run: &mut Run,
@@ -1279,18 +1345,8 @@ impl<'a, X: Expressions> Engine<'a, X> {
             })
         };
         if let Some(condition) = &source.condition {
-            let mut kept = 0;
-            for index in 0..items.len() {
-                let item = items[index];
-                if self
-                    .evaluate_boolean(run, group, condition, focus(item), vars)
-                    .await?
-                {
-                    items[kept] = item;
-                    kept += 1;
-                }
-            }
-            items.truncate(kept);
+            self.filter_source(run, group, source, condition, vars, &mut items)
+                .await?;
         }
         if let Some(check) = &source.check {
             for &item in &items {

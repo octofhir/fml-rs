@@ -143,6 +143,40 @@ impl Expressions for FhirPathExpressions {
             .await?;
         Ok(condition(&values))
     }
+
+    fn as_fhirpath(&self) -> Option<&Self> {
+        Some(self)
+    }
+}
+
+impl FhirPathExpressions {
+    pub(crate) async fn evaluate_filter(
+        &self,
+        expression: &str,
+        items: impl Iterator<Item = Item>,
+        alias: Option<String>,
+        variables: Vec<(String, Item)>,
+    ) -> Result<Vec<bool>, String> {
+        // Bind the first focus before typing the outer variables, just as
+        // in scalar evaluation. Only this filter can reuse those variables.
+        let mut outer = Vec::with_capacity(variables.len());
+        let mut result = Vec::with_capacity(items.size_hint().0);
+        let mut pending = variables.into_iter();
+        for item in items {
+            let input = self.collection(item).await?;
+            let context = self.context(input, alias.clone());
+            for (name, item) in pending.by_ref() {
+                outer.push((name, variable_value(self.collection(item).await?)));
+            }
+            for (name, value) in &outer {
+                context.set_variable(name.clone(), value.clone());
+            }
+            result.push(condition(
+                &self.evaluate_context(expression, &context).await?,
+            ));
+        }
+        Ok(result)
+    }
 }
 
 fn condition(values: &Collection) -> bool {
@@ -184,6 +218,14 @@ impl FhirPathExpressions {
         alias: Option<String>,
         variables: Vec<(String, Item)>,
     ) -> Result<Collection, String> {
+        let context = self.context(input, alias);
+        for (name, item) in variables {
+            context.set_variable(name, variable_value(self.collection(item).await?));
+        }
+        self.evaluate_context(expression, &context).await
+    }
+
+    fn context(&self, input: Collection, alias: Option<String>) -> EvaluationContext {
         let binding = alias.map(|name| (name, variable_value(input.clone())));
         let context = EvaluationContext::new_with_server(
             input,
@@ -196,12 +238,17 @@ impl FhirPathExpressions {
         if let Some((name, value)) = binding {
             context.set_variable(name, value);
         }
-        for (name, item) in variables {
-            context.set_variable(name, variable_value(self.collection(item).await?));
-        }
+        context
+    }
+
+    async fn evaluate_context(
+        &self,
+        expression: &str,
+        context: &EvaluationContext,
+    ) -> Result<Collection, String> {
         let result = self
             .engine
-            .evaluate(expression, &context)
+            .evaluate(expression, context)
             .await
             .map_err(|e| e.to_string())?;
         Ok(result.value)

@@ -72,6 +72,12 @@ pub trait Expressions {
                 .await
         }
     }
+
+    #[cfg(feature = "fhirpath")]
+    #[doc(hidden)]
+    fn as_fhirpath(&self) -> Option<&crate::FhirPathExpressions> {
+        None
+    }
 }
 
 /// A shared evaluator: one FHIRPath engine for many transforms.
@@ -110,6 +116,12 @@ impl<T: Expressions> Expressions for &T {
         variables: Vec<(String, Item)>,
     ) -> impl Future<Output = Result<bool, String>> {
         (**self).evaluate_predicate_at(expression, index, variables)
+    }
+
+    #[cfg(feature = "fhirpath")]
+    #[doc(hidden)]
+    fn as_fhirpath(&self) -> Option<&crate::FhirPathExpressions> {
+        (**self).as_fhirpath()
     }
 }
 

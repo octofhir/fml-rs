@@ -1,5 +1,5 @@
 //! Batch transforms using a host predicate or the embedded R4 FHIRPath evaluator.
-//! Pass a count followed by host, predicate, full or vars. See the crate README for measurement details.
+//! Pass a record count, host/predicate/full/vars, and optionally the number of copies of each name.
 use fml_check::{CoreDefinitions, Release};
 use fml_engine::{Engine, Expressions, Item};
 use serde_json::json;
@@ -133,13 +133,22 @@ async fn measure(count: usize, host: impl Expressions, text: &str) {
     let engine = Engine::new(&definitions, &host);
     let official = json!({"use":"official","given":["Alex","Jo"],"_given":[null,{"id":"second"}]});
     let other = json!({"use":"nickname","given":["AJ"]});
+    let copies: usize = std::env::args()
+        .nth(3)
+        .map(|n| n.parse().expect("copies per name"))
+        .unwrap_or(1);
+    assert!(copies > 0);
+    let mut mixed = Vec::new();
+    for _ in 0..copies {
+        mixed.extend([other.clone(), official.clone()]);
+    }
     let cases = [
         (
-            json!({"resourceType":"Patient","id":"p1","name":[other,official]}),
-            json!({"resourceType":"Patient","id":"p1","name":[official]}),
+            json!({"resourceType":"Patient","id":"p1","name":mixed}),
+            json!({"resourceType":"Patient","id":"p1","name":vec![official; copies]}),
         ),
         (
-            json!({"resourceType":"Patient","id":"p2","name":[other]}),
+            json!({"resourceType":"Patient","id":"p2","name":vec![other; copies]}),
             json!({"resourceType":"Patient","id":"p2"}),
         ),
     ];
