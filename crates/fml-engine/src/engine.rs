@@ -1446,32 +1446,33 @@ impl<'a, X: Expressions> Engine<'a, X> {
             destination = Some(dest);
         }
         if target.transform.is_some() {
-            let produced = if target.transform.as_deref() == Some("evaluate") {
-                let values = self
+            let (single, values);
+            let produced: &[NodeId] = if target.transform.as_deref() == Some("evaluate") {
+                values = self
                     .evaluate_transform(run, group, rule, target, vars)
                     .await?;
                 if values.len() > 1 {
                     self.check_several(run, rule, target, destination, element, values.len())?;
                 }
-                values
+                &values
             } else {
-                self.run_transform(
-                    run,
-                    group,
-                    rule,
-                    target,
-                    vars,
-                    destination,
-                    element,
-                    source_variable,
-                    at_root,
-                )
-                .await?
-                .into_iter()
-                .collect()
+                single = self
+                    .run_transform(
+                        run,
+                        group,
+                        rule,
+                        target,
+                        vars,
+                        destination,
+                        element,
+                        source_variable,
+                        at_root,
+                    )
+                    .await?;
+                single.as_slice()
             };
             if let Some(dest) = destination {
-                for &item in &produced {
+                for &item in produced {
                     match element {
                         Some(element) => {
                             run.tree
