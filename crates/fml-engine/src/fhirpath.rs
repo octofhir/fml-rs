@@ -109,6 +109,38 @@ impl Expressions for FhirPathExpressions {
         focus: Option<Item>,
         variables: Vec<(String, Item)>,
     ) -> Result<Vec<Item>, String> {
+        let values = self
+            .evaluate_collection(expression, focus, variables)
+            .await?;
+        Ok(values.into_vec().into_iter().map(item).collect())
+    }
+
+    async fn evaluate_predicate(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> Result<bool, String> {
+        let values = self
+            .evaluate_collection(expression, focus, variables)
+            .await?;
+        Ok(match values.len() {
+            0 => false,
+            1 => values
+                .first()
+                .is_some_and(|value| value.to_json_value() != serde_json::Value::Bool(false)),
+            _ => true,
+        })
+    }
+}
+
+impl FhirPathExpressions {
+    async fn evaluate_collection(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> Result<Collection, String> {
         let input = match focus {
             Some(item) => self.collection(item).await?,
             None => Collection::empty(),
@@ -135,7 +167,7 @@ impl Expressions for FhirPathExpressions {
             .evaluate(expression, &context)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(result.value.into_vec().into_iter().map(item).collect())
+        Ok(result.value)
     }
 }
 

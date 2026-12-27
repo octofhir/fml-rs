@@ -322,6 +322,12 @@ impl GroupRef {
     }
 }
 
+struct ExpressionInputs<'a> {
+    bound: std::borrow::Cow<'a, str>,
+    focus: Option<Item>,
+    variables: Vec<(String, Item)>,
+}
+
 /// State of one transform.
 #[derive(Default)]
 struct Run {
@@ -2088,14 +2094,14 @@ impl<'a, X: Expressions> Engine<'a, X> {
         })
     }
 
-    async fn evaluate_items(
+    async fn expression_inputs<'e>(
         &self,
         run: &mut Run,
         group: &GroupRef,
-        expression: &str,
+        expression: &'e str,
         focus: Option<NodeId>,
         vars: &Vars,
-    ) -> Result<Vec<Item>> {
+    ) -> Result<ExpressionInputs<'e>> {
         // Only the variables the expression names: serializing every variable in scope for
         // every expression would copy the whole input each time.
         let plan = self.expression_plan(expression);
@@ -2121,10 +2127,11 @@ impl<'a, X: Expressions> Engine<'a, X> {
         }
         let bound = plan.bind(expression, |name| variables.iter().any(|(n, _)| n == name));
         let focus = focus.map(|node| self.item(run, node));
-        self.expressions
-            .evaluate_owned(&bound, focus, variables)
-            .await
-            .map_err(|e| Error::new(format!("`{expression}`: {e}")))
+        Ok(ExpressionInputs {
+            bound,
+            focus,
+            variables,
+        })
     }
 
     async fn evaluate(
@@ -2135,9 +2142,18 @@ impl<'a, X: Expressions> Engine<'a, X> {
         focus: Option<NodeId>,
         vars: &Vars,
     ) -> Result<Vec<NodeId>> {
-        let results = self
-            .evaluate_items(run, group, expression, focus, vars)
+        let ExpressionInputs {
+            bound,
+            focus,
+            variables,
+        } = self
+            .expression_inputs(run, group, expression, focus, vars)
             .await?;
+        let results = self
+            .expressions
+            .evaluate_owned(&bound, focus, variables)
+            .await
+            .map_err(|e| Error::new(format!("`{expression}`: {e}")))?;
         let types = self.types();
         Ok(results
             .into_iter()
@@ -2164,16 +2180,17 @@ impl<'a, X: Expressions> Engine<'a, X> {
         focus: Option<NodeId>,
         vars: &Vars,
     ) -> Result<bool> {
-        // Predicates only inspect the result. Don't retain a node per candidate in the
-        // transformation tree for the rest of the run.
-        let values = self
-            .evaluate_items(run, group, expression, focus, vars)
+        let ExpressionInputs {
+            bound,
+            focus,
+            variables,
+        } = self
+            .expression_inputs(run, group, expression, focus, vars)
             .await?;
-        Ok(match values.as_slice() {
-            [] => false,
-            [single] => single.json != Value::Bool(false),
-            _ => true,
-        })
+        self.expressions
+            .evaluate_predicate(&bound, focus, variables)
+            .await
+            .map_err(|e| Error::new(format!("`{expression}`: {e}")))
     }
 
     /// A node for FHIRPath. A backbone element is named by its path (`QuestionnaireResponse.item`),

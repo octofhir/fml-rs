@@ -39,6 +39,24 @@ pub trait Expressions {
     ) -> impl Future<Output = Result<Vec<Item>, String>> {
         async move { self.evaluate(expression, focus.as_ref(), &variables).await }
     }
+    /// Evaluate a mapping condition for `where` or `check`. Empty results and
+    /// a single JSON false fail. All other results pass, including multiple values.
+    /// Hosts can override this to avoid materializing output items.
+    fn evaluate_predicate(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<bool, String>> {
+        async move {
+            let values = self.evaluate_owned(expression, focus, variables).await?;
+            Ok(match values.as_slice() {
+                [] => false,
+                [single] => single.json != Value::Bool(false),
+                _ => true,
+            })
+        }
+    }
 }
 
 /// A shared evaluator: one FHIRPath engine for many transforms.
@@ -59,6 +77,15 @@ impl<T: Expressions> Expressions for &T {
         variables: Vec<(String, Item)>,
     ) -> impl Future<Output = Result<Vec<Item>, String>> {
         (**self).evaluate_owned(expression, focus, variables)
+    }
+
+    fn evaluate_predicate(
+        &self,
+        expression: &str,
+        focus: Option<Item>,
+        variables: Vec<(String, Item)>,
+    ) -> impl Future<Output = Result<bool, String>> {
+        (**self).evaluate_predicate(expression, focus, variables)
     }
 }
 
@@ -174,6 +201,49 @@ fn is_path_start(name: &SyntaxNode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn borrowed_hosts_keep_mapping_predicate_semantics() {
+        struct Host;
+        impl Expressions for Host {
+            async fn evaluate(
+                &self,
+                expression: &str,
+                _: Option<&Item>,
+                _: &[(String, Item)],
+            ) -> Result<Vec<Item>, String> {
+                let values: Vec<Value> =
+                    serde_json::from_str(expression).map_err(|e| e.to_string())?;
+                Ok(values
+                    .into_iter()
+                    .map(|json| Item {
+                        json,
+                        type_name: None,
+                    })
+                    .collect())
+            }
+        }
+        for (expr, expected) in [
+            ("[]", false),
+            ("[false]", false),
+            ("[true]", true),
+            ("[false,false]", true),
+            ("[0]", true),
+            (r#"["false"]"#, true),
+        ] {
+            assert_eq!(
+                Expressions::evaluate_predicate(&&Host, expr, None, vec![])
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            Host.evaluate_predicate("invalid", None, vec![])
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn binds_variables_at_path_starts() {
