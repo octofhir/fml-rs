@@ -586,10 +586,9 @@ impl Tree {
         match &node.data {
             Data::Primitive(value, _) => value.clone(),
             Data::Complex(properties) => {
-                let mut object = Map::new();
-                if (node.resource || node.ty.is_resource())
-                    && let Some(name) = self.fhir_type(id)
-                {
+                let resource = node.resource || node.ty.is_resource();
+                let mut object = Map::with_capacity(properties.len() + usize::from(resource));
+                if resource && let Some(name) = self.fhir_type(id) {
                     object.insert("resourceType".to_owned(), Value::String(name));
                 }
                 self.write_properties(properties, &mut object);
@@ -637,7 +636,7 @@ impl Tree {
     fn primitive_element(&self, id: NodeId) -> Option<Value> {
         match &self.nodes[id.0].data {
             Data::Primitive(_, properties) if !properties.is_empty() => {
-                let mut object = Map::new();
+                let mut object = Map::with_capacity(properties.len());
                 self.write_properties(properties, &mut object);
                 (!object.is_empty()).then_some(Value::Object(object))
             }
