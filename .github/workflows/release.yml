@@ -18,6 +18,10 @@ on:
           - minor
           - major
 
+concurrency:
+  group: fml-release
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -96,6 +100,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Set version
         run: scripts/set-version.sh "${{ needs.version.outputs.next }}"
+      - name: Verify the release still matches main
+        run: |
+          head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$GITHUB_REF" != refs/heads/main || "$head" != "$GITHUB_SHA" ]]; then
+            echo "::error::Run the release from the current main commit."
+            exit 1
+          fi
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -133,7 +144,7 @@ jobs:
             echo "## Install"
             echo
             echo '```sh'
-            echo "cargo install fml-cli --version ${{ needs.version.outputs.next }}"
+            echo "cargo install --locked fml-cli --version ${{ needs.version.outputs.next }}"
             echo '```'
             echo
             echo "Or download a binary below. Crates: fml-syntax, fml-xml, fml-model, fml-check, fml-engine, fml-lsp, fml-cli."

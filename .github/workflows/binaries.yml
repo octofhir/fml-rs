@@ -23,6 +23,7 @@ env:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -34,9 +35,6 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             name: fml-macos-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            name: fml-macos-x64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             name: fml-windows-x64
@@ -55,6 +53,12 @@ jobs:
         run: scripts/set-version.sh "${{ inputs.version }}"
       - name: Build
         run: cargo build --release --locked --package fml-cli --target ${{ matrix.target }}
+      # Both macOS archives share one runner and the same example fixtures.
+      - name: Build Intel CLI on the macOS runner
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked --package fml-cli --target x86_64-apple-darwin
       - name: Stage CLI and offline examples
         shell: bash
         run: |
@@ -64,22 +68,33 @@ jobs:
           mkdir -p "$dest"
           cp "target/${{ matrix.target }}/release/$binary" crates/fml-cli/README.md LICENSE-MIT LICENSE-APACHE "$dest/"
           cp -R crates/fml-cli/examples "$dest/"
-          cd "$dest"
-          # An Intel macOS build can be cross-compiled on an ARM runner.
-          if [[ "$RUNNER_OS" != macOS || "$RUNNER_ARCH" != ARM64 || "${{ matrix.target }}" != x86_64-apple-darwin ]]; then
-            "./$binary" test examples/tests
-            "./$binary" test examples/official-names --fhir r4
+          native="$dest"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            intel=dist/fml-macos-x64
+            cp -R "$dest" "$intel"
+            cp target/x86_64-apple-darwin/release/fml "$intel/fml"
+            lipo "$dest/fml" -verify_arch arm64
+            lipo "$intel/fml" -verify_arch x86_64
+            if [[ "$RUNNER_ARCH" == X64 ]]; then native="$intel"; fi
           fi
+          cd "$native"
+          "./$binary" test examples/tests
+          "./$binary" test examples/official-names --fhir r4
       - name: Archive (Unix)
         if: runner.os != 'Windows'
-        run: tar -C dist -czf dist/${{ matrix.name }}.tar.gz ${{ matrix.name }}
+        run: |
+          tar -C dist -czf dist/${{ matrix.name }}.tar.gz ${{ matrix.name }}
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            tar -C dist -czf dist/fml-macos-x64.tar.gz fml-macos-x64
+          fi
       - name: Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path dist/${{ matrix.name }} -DestinationPath dist/${{ matrix.name }}.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: ${{ runner.os == 'macOS' && 'fml-macos' || matrix.name }}
+          if-no-files-found: error
           path: |
             dist/*.tar.gz
             dist/*.zip

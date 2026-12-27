@@ -4,7 +4,7 @@ A command-line tool for the [FHIR Mapping Language](https://build.fhir.org/ig/HL
 check, format, compile, print, run and test FML maps. A single binary, no JVM.
 
 ```sh
-cargo install fml-cli
+cargo install --locked fml-cli
 ```
 
 Or download a binary for Linux, macOS or Windows from the

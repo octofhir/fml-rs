@@ -46,7 +46,7 @@ package-manager integration.
 ## Install
 
 ```sh
-cargo install --git https://github.com/octofhir/fml-rs fml-cli
+cargo install --locked fml-cli
 ```
 
 Releases also carry ready-built `fml` binaries for Linux (x64, arm64), macOS (arm64, x64) and
