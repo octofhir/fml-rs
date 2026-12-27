@@ -132,6 +132,16 @@ jobs:
           fi
           git tag "v${{ needs.version.outputs.next }}"
           git push origin HEAD:main "v${{ needs.version.outputs.next }}"
+
+  # A retry after tagging must not publish crates or bump main a second time.
+  github-release:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/v${{ needs.version.outputs.next }}
+          fetch-depth: 0
       - name: Release notes
         run: |
           previous=$(git describe --tags --abbrev=0 "v${{ needs.version.outputs.next }}^" 2>/dev/null || true)
@@ -157,6 +167,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ needs.version.outputs.next }}" dist/* \
+          gh release create "v${{ needs.version.outputs.next }}" --verify-tag dist/* \
             --title "fml ${{ needs.version.outputs.next }}" \
             --notes-file notes.md

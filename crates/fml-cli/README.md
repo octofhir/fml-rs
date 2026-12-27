@@ -86,7 +86,6 @@ JSON file, an input and one or both of the following checks.
 
 ```json
 {
-  "maps": ["imports/"],
   "tests": [
     {
       "name": "Patient identifier",
@@ -103,8 +102,9 @@ For several inputs using the same map, put the cases in one manifest and reuse
 the same `map` path. One `fml test` process loads that map once, shares the
 compiled map across cases and starts each transformation with fresh IDs.
 
-Paths in the manifest resolve beside the manifest. Omit `maps` when no additional
-StructureMaps or ConceptMaps are needed. Use `--fhir` and `--package` as for `run`,
+Paths resolve relative to the manifest. If a map uses other StructureMaps
+or ConceptMaps, put them in an `imports` directory beside the manifest and
+add `"maps": ["imports/"]` alongside `"tests"`. Use `--fhir` and `--package` as for `run`,
 including for XML inputs. Test maps have no server access. Package specifications
 may still download definitions. FML-generated UUIDs count up from 1 for each case.
 Avoid time-dependent expressions in exact-output tests.
