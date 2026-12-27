@@ -9,5 +9,6 @@ publish = false
 [dependencies]
 fml-check = { path = "../../crates/fml-check", features = ["fhirschema"] }
 fml-engine = { path = "../../crates/fml-engine", features = ["fhirpath"] }
+fml-model = { path = "../../crates/fml-model" }
 futures = "0.3"
 serde_json = "1"
