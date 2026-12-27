@@ -19,21 +19,22 @@ outputs and treats warnings or unexpected extra resources as failures.
 
 ### Use the example in your own Rust application
 
-For the published **0.2.8** crates, add these dependencies to `Cargo.toml`.
+For **0.2.9** and later, add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-fml-check = { version = "=0.2.8", features = ["fhirschema"] }
-fml-engine = { version = "=0.2.8", features = ["fhirpath"] }
-fml-model = "=0.2.8"
+fml-check = { version = "0.2.9", features = ["fhirschema"] }
+fml-engine = { version = "0.2.9", features = ["fhirpath"] }
+fml-model = "0.2.9"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-Copy `examples/patient_batch.rs` into `src/main.rs` and replace
+Copy [patient_batch.rs](examples/patient_batch.rs) into `src/main.rs` and
+run `cargo run`. The example reuses the compiled map, definitions and evaluator.
+
+If you use 0.2.8, keep your existing dependency versions and replace
 `engine.transform_shared(&map, source)` with `engine.transform(&map, source)`.
-Run `cargo run`. The checkout adds the unreleased `transform_shared` method.
-Both versions can reuse the compiled map, definitions and evaluator.
 
 ## Features
 
@@ -107,12 +108,14 @@ terminology server.
 cargo run --locked -p fml-engine --no-default-features --example translate
 ```
 
-To use the published 0.2.8 crates, copy the example into `src/main.rs` and
-use the dependencies from the Patient example above with one change. Set
-`fml-engine = { version = "=0.2.8", default-features = false }`. The map
-uses no FHIRPath expressions. Replace `Arc::new(compiled.map)` with
-`compiled.map`, remove the `Arc` import and replace each `transform_shared`
-call with `transform`.
+To run [translate.rs](examples/translate.rs) in your own project with
+0.2.9 or later, copy it into `src/main.rs` and use the dependencies from
+the Patient example with one change. Set
+`fml-engine = { version = "0.2.9", default-features = false }`.
+The map uses no FHIRPath expressions.
+
+For 0.2.8, replace `Arc::new(compiled.map)` with `compiled.map`, remove
+the `Arc` import and replace each `transform_shared` call with `transform`.
 
 The example reuses a compiled map and a `ConceptMapSet`. Only the first
 Observation goes to standard output. The other two demonstrate why callers
@@ -143,7 +146,7 @@ successful transform alone does not establish that the output is complete.
 
 ### Reuse large ConceptMaps
 
-For repeated translations in this checkout, keep one engine and reuse the
+For repeated translations, keep one engine and reuse the
 same compiled map with `transform_shared`. A `ConceptMapSet` already returns
 shared maps. A custom `ConceptMapResolver` can do the same by returning an
 `Arc::clone` of its existing value for each lookup.
@@ -160,9 +163,9 @@ resources or answers from an external terminology service.
 
 ## Batch processing
 
-In this checkout, store the compiled map in an `Arc<StructureMap>` and call
+With 0.2.9 or later, store the compiled map in an `Arc<StructureMap>` and call
 `transform_shared` for each record to avoid a deep copy of the map. For
-published 0.2.8, use `transform` as described above.
+0.2.8, use `transform` as described above.
 
 ```rust,ignore
 let map = std::sync::Arc::new(compiled.map);
@@ -188,7 +191,7 @@ The [batch example](examples/batch.rs) alternates two synthetic Patients and
 checks every result, including primitive metadata and the absence of a filtered
 name. Compare `host` and `predicate` with the same map and records. Both
 check whether a name is official. The second host implements
-`Expressions::evaluate_predicate` (available in this checkout) so `where`
+`Expressions::evaluate_predicate` (available since 0.2.9) so `where`
 and `check` can receive a boolean directly. Existing hosts can keep
 implementing only `evaluate`. The default treats an empty result or a
 single JSON `false` as false. It propagates evaluation errors.
