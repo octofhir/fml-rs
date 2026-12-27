@@ -40,6 +40,22 @@ fn patient() -> Value {
 }
 
 #[tokio::test]
+async fn conditions_use_the_whole_expression_result() {
+    let body = r#"group Main(source src : Patient, target tgt : Patient) {
+  src where (false) -> tgt.active = true "falseValue";
+  src where (birthDate) -> tgt.gender = 'unknown' "empty";
+  src where (name) -> tgt.id = 'complex' "oneObject";
+  src where (name.given) -> tgt.language = 'en' "severalValues";
+  src where (true) check (name.family.exists()) -> tgt.active = false "trueValue";
+}
+"#;
+    assert_eq!(
+        run(body, patient()).await.unwrap(),
+        json!({"resourceType":"Patient", "id":"complex", "language":"en", "active":false})
+    );
+}
+
+#[tokio::test]
 async fn dependent_groups_run_before_nested_rules() {
     let body = r#"group Main(source src : Patient, target tgt : Patient) {
   src.name as n -> tgt.name as t then Family(n, t), Given(n, t) {

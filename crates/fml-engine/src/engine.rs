@@ -2095,66 +2095,76 @@ impl<'a, X: Expressions> Engine<'a, X> {
         })
     }
 
-    fn evaluate<'r>(
-        &'r self,
-        run: &'r mut Run,
-        group: &'r GroupRef,
-        expression: &'r str,
+    async fn evaluate_items(
+        &self,
+        run: &mut Run,
+        group: &GroupRef,
+        expression: &str,
         focus: Option<NodeId>,
-        vars: &'r Vars,
-    ) -> BoxFuture<'r, Result<Vec<NodeId>>> {
-        Box::pin(async move {
-            // Only the variables the expression names: serializing every variable in scope for
-            // every expression would copy the whole input each time.
-            let plan = self.expression_plan(expression);
-            let referenced = &plan.names;
-            let mut names: HashSet<String> = vars
-                .names()
-                .filter(|name| referenced.contains(*name))
-                .map(str::to_owned)
-                .collect();
-            let mut variables = Vec::new();
-            for name in &names {
-                if let Some(node) = vars.value(name) {
-                    variables.push((name.clone(), self.item(run, node)));
+        vars: &Vars,
+    ) -> Result<Vec<Item>> {
+        // Only the variables the expression names: serializing every variable in scope for
+        // every expression would copy the whole input each time.
+        let plan = self.expression_plan(expression);
+        let referenced = &plan.names;
+        let mut names: HashSet<String> = vars
+            .names()
+            .filter(|name| referenced.contains(*name))
+            .map(str::to_owned)
+            .collect();
+        let mut variables = Vec::new();
+        for name in &names {
+            if let Some(node) = vars.value(name) {
+                variables.push((name.clone(), self.item(run, node)));
+            }
+        }
+        for constant in &group.map.constants {
+            if names.contains(&constant.name) || expression == constant.value {
+                continue;
+            }
+            if referenced.contains(&constant.name) {
+                let values = self.constant(run, group, &constant.name).await?;
+                if let [value] = values.as_slice() {
+                    variables.push((constant.name.clone(), self.item(run, *value)));
+                    names.insert(constant.name.clone());
                 }
             }
-            for constant in &group.map.constants {
-                if names.contains(&constant.name) || expression == constant.value {
-                    continue;
+        }
+        let bound = plan.bind(expression, &names);
+        let focus = focus.map(|node| self.item(run, node));
+        self.expressions
+            .evaluate_owned(&bound, focus, variables)
+            .await
+            .map_err(|e| Error::new(format!("`{expression}`: {e}")))
+    }
+
+    async fn evaluate(
+        &self,
+        run: &mut Run,
+        group: &GroupRef,
+        expression: &str,
+        focus: Option<NodeId>,
+        vars: &Vars,
+    ) -> Result<Vec<NodeId>> {
+        let results = self
+            .evaluate_items(run, group, expression, focus, vars)
+            .await?;
+        let types = self.types();
+        Ok(results
+            .into_iter()
+            .map(|item| {
+                let ty = item
+                    .type_name
+                    .as_deref()
+                    .map(|t| types.structure(&type_url(t, CORE)))
+                    .unwrap_or(Type::Unknown);
+                if item.json.is_object() {
+                    run.tree.load(&item.json, ty, &types)
+                } else {
+                    run.tree.primitive(item.json, ty, item.type_name)
                 }
-                if referenced.contains(&constant.name) {
-                    let values = self.constant(run, group, &constant.name).await?;
-                    if let [value] = values.as_slice() {
-                        variables.push((constant.name.clone(), self.item(run, *value)));
-                        names.insert(constant.name.clone());
-                    }
-                }
-            }
-            let bound = plan.bind(expression, &names);
-            let focus = focus.map(|node| self.item(run, node));
-            let results = self
-                .expressions
-                .evaluate_owned(&bound, focus, variables)
-                .await
-                .map_err(|e| Error::new(format!("`{expression}`: {e}")))?;
-            let types = self.types();
-            Ok(results
-                .into_iter()
-                .map(|item| {
-                    let ty = item
-                        .type_name
-                        .as_deref()
-                        .map(|t| types.structure(&type_url(t, CORE)))
-                        .unwrap_or(Type::Unknown);
-                    if item.json.is_object() {
-                        run.tree.load(&item.json, ty, &types)
-                    } else {
-                        run.tree.primitive(item.json, ty, item.type_name)
-                    }
-                })
-                .collect())
-        })
+            })
+            .collect())
     }
 
     async fn evaluate_boolean(
@@ -2165,10 +2175,14 @@ impl<'a, X: Expressions> Engine<'a, X> {
         focus: Option<NodeId>,
         vars: &Vars,
     ) -> Result<bool> {
-        let values = self.evaluate(run, group, expression, focus, vars).await?;
+        // Predicates only inspect the result. Don't retain a node per candidate in the
+        // transformation tree for the rest of the run.
+        let values = self
+            .evaluate_items(run, group, expression, focus, vars)
+            .await?;
         Ok(match values.as_slice() {
             [] => false,
-            [single] => run.tree.value(*single) != Some(&Value::Bool(false)),
+            [single] => single.json != Value::Bool(false),
             _ => true,
         })
     }
