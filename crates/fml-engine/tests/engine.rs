@@ -409,6 +409,16 @@ group Main(source src : Patient, target tgt : Patient) {
   } "name";
 }
 "#;
+    // A single child still represents a repeating element. Metadata can
+    // also be the only content of that child.
+    for name in [
+        json!({"given": ["one"], "_given": [{"id":"first"}]}),
+        json!({"_given": [{"id":"only"}]}),
+        json!({"given": ["one","two"], "_given": [null, {"id":"second"}]}),
+    ] {
+        let source = json!({"resourceType":"Patient", "name":[name]});
+        assert_eq!(run(map, source.clone()).await.unwrap(), source);
+    }
     let source = json!({
         "resourceType": "Patient",
         "name": [{

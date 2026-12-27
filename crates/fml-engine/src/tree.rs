@@ -47,7 +47,49 @@ struct Property {
     many: bool,
     /// Position in the definition, for writing elements in order.
     index: Option<usize>,
-    values: Vec<NodeId>,
+    values: Children,
+}
+
+/// Keep the common singleton inline, independently of FHIR cardinality.
+/// Empty arrays and genuinely repeating fields use a vector.
+#[derive(Debug, Clone)]
+enum Children {
+    One(NodeId),
+    Many(Vec<NodeId>),
+}
+
+impl Children {
+    fn load(values: &[Value], mut load: impl FnMut(&Value) -> NodeId) -> Self {
+        match values {
+            [only] => Self::One(load(only)),
+            _ => Self::Many(values.iter().map(load).collect()),
+        }
+    }
+
+    fn push(&mut self, child: NodeId) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, child]),
+            Self::Many(values) => values.push(child),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [NodeId] {
+        match self {
+            Self::One(value) => std::slice::from_mut(value),
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl std::ops::Deref for Children {
+    type Target = [NodeId];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
 }
 
 /// An element of a node, as the definitions describe it.
@@ -228,14 +270,11 @@ impl Tree {
             // `_name` without `name`: a primitive that has only an id or extensions.
             if let Some(base) = key.strip_prefix('_') {
                 let (slot, child_ty, _) = self.slot_for_key(&ty, base, types);
-                let children: Vec<NodeId> = items(value)
-                    .iter()
-                    .map(|element| {
-                        let child = self.primitive(Value::Null, child_ty.clone(), None);
-                        self.load_primitive_element(child, element, types);
-                        child
-                    })
-                    .collect();
+                let children = Children::load(items(value), |element| {
+                    let child = self.primitive(Value::Null, child_ty.clone(), None);
+                    self.load_primitive_element(child, element, types);
+                    child
+                });
                 let many = slot.many || value.is_array();
                 self.properties_mut(id).push(Property {
                     name: slot.name,
@@ -249,9 +288,7 @@ impl Tree {
                 continue;
             }
             let (slot, child_ty, element) = self.slot_for_key(&ty, key, types);
-            let values = items(value);
-            let mut children = Vec::with_capacity(values.len());
-            for item in values {
+            let children = Children::load(items(value), |item| {
                 // A value that names its type (`@type`) has that type.
                 let item_ty = match (item.get(TYPE_KEY).and_then(Value::as_str), &element) {
                     (Some(name), Some(element)) => match types.named_type(element, name) {
@@ -260,8 +297,8 @@ impl Tree {
                     },
                     _ => child_ty.clone(),
                 };
-                children.push(self.load(item, item_ty, types));
-            }
+                self.load(item, item_ty, types)
+            });
             // The primitives' `id` and `extension`, from the `_name` sibling.
             if has_metadata {
                 shadow.clear();
@@ -376,9 +413,9 @@ impl Tree {
         let mut out = Vec::new();
         for property in self.properties(id) {
             if property.name == name {
-                out.extend(&property.values);
+                out.extend_from_slice(&property.values);
             } else if property.choice && name.starts_with(&property.name) {
-                for &value in &property.values {
+                for &value in property.values.iter() {
                     let suffix = &name[property.name.len()..];
                     if self
                         .fhir_type(value)
@@ -500,7 +537,7 @@ impl Tree {
                 typed: slot.typed,
                 many: slot.many,
                 index: slot.index,
-                values: vec![child],
+                values: Children::One(child),
             }),
         }
     }
@@ -514,12 +551,15 @@ impl Tree {
         else {
             return;
         };
-        let Some(at) = property.values.iter().position(|&v| v == value) else {
+        let Children::Many(values) = &mut property.values else {
             return;
         };
-        property.values.remove(at);
-        let index = index.map_or(property.values.len(), |i| i.min(property.values.len()));
-        property.values.insert(index, value);
+        let Some(at) = values.iter().position(|&v| v == value) else {
+            return;
+        };
+        values.remove(at);
+        let index = index.map_or(values.len(), |i| i.min(values.len()));
+        values.insert(index, value);
     }
 
     /// Copies the content of `from` into `to`, as when a value is assigned to an existing target.
@@ -541,7 +581,7 @@ impl Tree {
             Data::Primitive(_, properties) | Data::Complex(properties) => properties,
         };
         for property in properties {
-            for child in &mut property.values {
+            for child in property.values.as_mut_slice() {
                 *child = self.deep_copy(*child);
             }
         }
@@ -571,7 +611,7 @@ impl Tree {
         while let Some(node) = stack.pop() {
             if seen.insert(node) {
                 for property in self.properties(node) {
-                    stack.extend(&property.values);
+                    stack.extend_from_slice(&property.values);
                 }
             }
         }
@@ -697,14 +737,14 @@ impl Tree {
                 for (index, (_, json, element)) in values.enumerate() {
                     if !json.is_null() || !jsons.is_empty() {
                         if jsons.is_empty() {
-                            jsons.reserve(property.values.len());
+                            jsons.reserve_exact(property.values.len());
                             jsons.resize(index, Value::Null);
                         }
                         jsons.push(json);
                     }
                     if element.is_some() || !elements.is_empty() {
                         if elements.is_empty() {
-                            elements.reserve(property.values.len());
+                            elements.reserve_exact(property.values.len());
                             elements.resize(index, Value::Null);
                         }
                         elements.push(element.unwrap_or(Value::Null));
