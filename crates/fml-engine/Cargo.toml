@@ -25,9 +25,9 @@ fhirpath = [
 ]
 
 [dependencies]
-fml-syntax = { path = "../fml-syntax", version = "0.2.8" }
-fml-model = { path = "../fml-model", version = "0.2.8" }
-fml-check = { path = "../fml-check", version = "0.2.8" }
+fml-syntax = { path = "../fml-syntax", version = "0.2.9" }
+fml-model = { path = "../fml-model", version = "0.2.9" }
+fml-check = { path = "../fml-check", version = "0.2.9" }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
 # Time zone names for the `z` format code: the IANA database is bundled, so it works the same
@@ -39,7 +39,7 @@ octofhir-fhir-model = { version = "0.1.20", default-features = false, optional =
 
 [dev-dependencies]
 async-trait = "0.1"
-fml-check = { path = "../fml-check", version = "0.2.8", features = ["fhirschema"] }
+fml-check = { path = "../fml-check", version = "0.2.9", features = ["fhirschema"] }
 fml-xml = { path = "../fml-xml" }
 tokio = { version = "1", features = ["macros", "rt"] }
 
