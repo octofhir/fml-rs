@@ -1,0 +1,8 @@
+{
+  "resourceType": "Patient",
+  "id": "excluded",
+  "name": [
+    { "use": "nickname", "given": ["Sam"] },
+    { "family": "Lee" }
+  ]
+}

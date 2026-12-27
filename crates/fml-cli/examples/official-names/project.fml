@@ -1,0 +1,10 @@
+/// url = 'http://example.org/StructureMap/OfficialNames'
+/// name = 'OfficialNames'
+
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as target
+
+group Main(source src : Patient, target tgt : Patient) {
+  src.id as i -> tgt.id = i "id";
+  src.name as n where (use = 'official') -> tgt.name = n "official";
+}

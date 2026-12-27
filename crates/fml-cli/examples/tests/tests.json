@@ -1,0 +1,11 @@
+{
+  "tests": [
+    {
+      "name": "Patient identifier",
+      "map": "patient.fml",
+      "input": "patient.json",
+      "expected": "expected.json",
+      "assert": ["subject.reference = 'Patient/example'", "code.text.exists()"]
+    }
+  ]
+}

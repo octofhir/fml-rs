@@ -806,6 +806,7 @@ dependencies = [
  "fml-xml",
  "octofhir-canonical-manager",
  "octofhir-fhir-model",
+ "serde",
  "serde_json",
  "tar",
  "tempfile",

@@ -1,5 +1,7 @@
 //! `fml`: format and check FHIR Mapping Language files.
 
+mod suite;
+
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -104,6 +106,8 @@ enum Command {
         #[arg(long, value_parser = parse_server_url)]
         server_url: Option<url::Url>,
     },
+    /// Test mappings against expected JSON and FHIRPath assertions.
+    Test(suite::Options),
     /// Read XML of a logical model into JSON, or write JSON of one as XML.
     Xml {
         #[command(subcommand)]
@@ -228,6 +232,7 @@ fn main() -> ExitCode {
                 server_url,
             },
         ),
+        Command::Test(options) => suite::run(options),
         Command::Xml { action } => xml(action),
         #[cfg(feature = "lsp")]
         Command::Lsp { fhir, packages } => lsp(fhir, &packages),
@@ -715,6 +720,143 @@ fn xml(action: XmlAction) -> Result<ExitCode> {
     }
 }
 
+/// Shared imports, packages and FHIRPath caches for a suite or a single run.
+struct Environment {
+    definitions: PackageDefinitions<CoreDefinitions>,
+    model: fml_xml::Model,
+    maps: MapSet,
+    concept_maps: ConceptMapSet,
+    runtime: tokio::runtime::Runtime,
+    expressions: FhirPathExpressions,
+}
+
+impl Environment {
+    fn new(
+        release: Release,
+        imports: &[PathBuf],
+        packages: &[String],
+        sources: &mut Sources,
+    ) -> Result<Self> {
+        let (definitions, package_resources) = definitions_with(release, packages)?;
+        let model = xml_model(package_resources.iter().map(|r| &r.json));
+        let templates = definitions.template_profiles().clone();
+        let mut maps = MapSet::new();
+        let mut concept_maps = ConceptMapSet::new();
+        for resource in package_resources {
+            add_resource(
+                &mut maps,
+                &mut concept_maps,
+                resource.json,
+                &resource.origin,
+            )?;
+        }
+        for path in imports {
+            let candidates = if path.is_dir() {
+                let mut found = files(std::slice::from_ref(path))?;
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?.path();
+                    if entry.extension().is_some_and(|e| e == "json") {
+                        found.push(entry);
+                    }
+                }
+                found.sort();
+                found
+            } else {
+                vec![path.clone()]
+            };
+            for candidate in candidates {
+                // JSON files may hold ConceptMaps for translate() as well as StructureMaps.
+                if candidate.extension().is_some_and(|e| e == "json") {
+                    let json: serde_json::Value =
+                        serde_json::from_str(&std::fs::read_to_string(&candidate)?)
+                            .map_err(|e| format!("{}: not JSON: {e}", candidate.display()))?;
+                    add_resource(
+                        &mut maps,
+                        &mut concept_maps,
+                        json,
+                        &candidate.display().to_string(),
+                    )?;
+                    continue;
+                }
+                maps.add(load_map(&candidate, sources)?);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start the runtime: {e}"))?;
+        let expressions =
+            runtime.block_on(FhirPathExpressions::with_templates(release, templates))?;
+        Ok(Self {
+            definitions,
+            model,
+            maps,
+            concept_maps,
+            runtime,
+            expressions,
+        })
+    }
+
+    fn engine(&self) -> Engine<'_, FhirPathExpressions> {
+        Engine::new(&self.definitions, self.expressions.clone())
+            .with_maps(&self.maps)
+            .with_concept_maps(&self.concept_maps)
+    }
+
+    fn read_input(&self, structure_map: &StructureMap, input: &Path) -> Result<serde_json::Value> {
+        let model = &self.model;
+        let text = std::fs::read_to_string(input)?;
+        let source: serde_json::Value = if is_xml(input, &text) {
+            if model.is_empty() {
+                return Err(format!(
+                    "{}: XML input needs the logical model's definitions (--package)",
+                    input.display()
+                )
+                .into());
+            }
+            let root = parameter_type_url(structure_map, "source").filter(|u| model.contains(u));
+            let document = fml_xml::read(&text, model, root.as_deref())
+                .map_err(|e| format!("{}: {e}", input.display()))?;
+            report_xml_issues(input, &document.issues);
+            document.json
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("{}: not JSON: {e}", input.display()))?
+        };
+        Ok(source)
+    }
+}
+
+fn output_json(
+    target: serde_json::Value,
+    produced: Vec<serde_json::Value>,
+    bundle: bool,
+) -> serde_json::Value {
+    if bundle {
+        let entries = std::iter::once(target)
+            .chain(produced)
+            .map(|resource| {
+                let mut entry = serde_json::json!({});
+                entry["resource"] = resource;
+                entry
+            })
+            .collect();
+        let mut result = serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+        });
+        result["entry"] = serde_json::Value::Array(entries);
+        return result;
+    }
+    if !produced.is_empty() {
+        eprintln!(
+            "warning: the map produced {} more resource(s) outside the target",
+            produced.len()
+        );
+    }
+    target
+}
+
 fn run(
     map: &Path,
     input: &Path,
@@ -724,88 +866,22 @@ fn run(
     packages: &[String],
     how: RunOptions,
 ) -> Result<ExitCode> {
-    let (definitions, package_resources) = definitions_with(release, packages)?;
-    let model = xml_model(package_resources.iter().map(|r| &r.json));
     let mut sources = Sources::default();
     let structure_map = load_map(map, &mut sources)?;
-    let text = std::fs::read_to_string(input)?;
-    let source: serde_json::Value = if is_xml(input, &text) {
-        if model.is_empty() {
-            return Err(format!(
-                "{}: XML input needs the logical model's definitions (--package)",
-                input.display()
-            )
-            .into());
-        }
-        let root = parameter_type_url(&structure_map, "source").filter(|u| model.contains(u));
-        let document = fml_xml::read(&text, &model, root.as_deref())
-            .map_err(|e| format!("{}: {e}", input.display()))?;
-        report_xml_issues(input, &document.issues);
-        document.json
-    } else {
-        serde_json::from_str(&text).map_err(|e| format!("{}: not JSON: {e}", input.display()))?
-    };
-    let templates = definitions.template_profiles().clone();
-    let mut maps = MapSet::new();
-    let mut concept_maps = ConceptMapSet::new();
-    for resource in package_resources {
-        add_resource(
-            &mut maps,
-            &mut concept_maps,
-            resource.json,
-            &resource.origin,
-        )?;
+    let mut env = Environment::new(release, imports, packages, &mut sources)?;
+    let source = env.read_input(&structure_map, input)?;
+    if let Some(url) = &how.server_url {
+        let provider = octofhir_fhir_model::HttpServerProvider::new(url.to_string())
+            .map_err(|e| e.to_string())?;
+        env.expressions = env
+            .expressions
+            .with_server_provider(std::sync::Arc::new(provider));
     }
-    for path in imports {
-        let candidates = if path.is_dir() {
-            let mut found = files(std::slice::from_ref(path))?;
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?.path();
-                if entry.extension().is_some_and(|e| e == "json") {
-                    found.push(entry);
-                }
-            }
-            found
-        } else {
-            vec![path.clone()]
-        };
-        for candidate in candidates {
-            // JSON files may hold ConceptMaps for translate() as well as StructureMaps.
-            if candidate.extension().is_some_and(|e| e == "json") {
-                let json: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&candidate)?)
-                        .map_err(|e| format!("{}: not JSON: {e}", candidate.display()))?;
-                add_resource(
-                    &mut maps,
-                    &mut concept_maps,
-                    json,
-                    &candidate.display().to_string(),
-                )?;
-                continue;
-            }
-            maps.add(load_map(&candidate, &mut sources)?);
-        }
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let result = runtime.block_on(async {
-        let mut expressions = FhirPathExpressions::with_templates(release, templates).await?;
-        if let Some(url) = &how.server_url {
-            let provider = octofhir_fhir_model::HttpServerProvider::new(url.to_string())
-                .map_err(|e| e.to_string())?;
-            expressions = expressions.with_server_provider(std::sync::Arc::new(provider));
-        }
-        Ok::<_, String>(
-            Engine::new(&definitions, expressions)
-                .with_maps(&maps)
-                .with_concept_maps(&concept_maps)
-                .with_trace(how.debug)
-                .transform(&structure_map, &source)
-                .await,
-        )
-    })?;
+    let result = env.runtime.block_on(
+        env.engine()
+            .with_trace(how.debug)
+            .transform(&structure_map, &source),
+    );
     let transformed = match result {
         Ok(transformed) => transformed,
         Err(error) => {
@@ -832,23 +908,7 @@ fn run(
     for warning in &transformed.warnings {
         eprintln!("warning: {warning}");
     }
-    let mut result = transformed.target.clone();
-    if how.bundle {
-        let entries: Vec<serde_json::Value> = std::iter::once(&transformed.target)
-            .chain(&transformed.produced)
-            .map(|resource| serde_json::json!({ "resource": resource }))
-            .collect();
-        result = serde_json::json!({
-            "resourceType": "Bundle",
-            "type": "collection",
-            "entry": entries,
-        });
-    } else if !transformed.produced.is_empty() {
-        eprintln!(
-            "warning: the map produced {} more resource(s); use --bundle to write them too",
-            transformed.produced.len()
-        );
-    }
+    let mut result = output_json(transformed.target, transformed.produced, how.bundle);
     if how.debug
         && let Some(trace) = &transformed.trace
     {
@@ -860,6 +920,7 @@ fn run(
         };
         result = debug_parameters(&report, &|source, position| sources.span(source, position));
     }
+    let model = &env.model;
     let target_xml = parameter_type_url(&structure_map, "target").filter(|u| model.contains(u));
     let format = how.format.unwrap_or(match &target_xml {
         Some(_) if !how.debug && !how.bundle => DataFormat::Xml,
@@ -867,7 +928,7 @@ fn run(
     });
     if format == DataFormat::Xml {
         let root = target_xml.ok_or("the map's target is not a logical model with an XML form")?;
-        let written = fml_xml::write(&result, &model, &root)?;
+        let written = fml_xml::write(&result, model, &root)?;
         report_xml_issues(Path::new("<result>"), &written.issues);
         write_output(output, &written.xml)?;
         return Ok(ExitCode::SUCCESS);

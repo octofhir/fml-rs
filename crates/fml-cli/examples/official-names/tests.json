@@ -1,0 +1,23 @@
+{
+  "tests": [
+    {
+      "name": "Keep official names in order and preserve primitive extensions",
+      "map": "project.fml",
+      "input": "mixed.json",
+      "expected": "mixed.expected.json",
+      "assert": [
+        "name.count() = 2",
+        "name[0].given.where(hasValue()).count() = 2",
+        "name[0].given.extension.value = 'unknown'",
+        "name[1].family = 'Roe'"
+      ]
+    },
+    {
+      "name": "Exclude both nickname and unspecified use",
+      "map": "project.fml",
+      "input": "excluded.json",
+      "expected": "excluded.expected.json",
+      "assert": ["name.empty()"]
+    }
+  ]
+}

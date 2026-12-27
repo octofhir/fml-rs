@@ -1,0 +1,11 @@
+/// url = 'http://example.org/StructureMap/PatientToBasic'
+/// name = 'PatientToBasic'
+
+uses "http://hl7.org/fhir/StructureDefinition/Patient" alias Patient as source
+uses "http://hl7.org/fhir/StructureDefinition/Basic" alias Basic as target
+
+group Main(source src : Patient, target tgt : Basic) {
+  src -> tgt.id = uuid() "id";
+  src -> tgt.code as c, c.text = 'Patient record' "code";
+  src -> tgt.subject = create('Reference') as r, r.reference = reference(src) "subject";
+}

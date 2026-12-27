@@ -1,0 +1,18 @@
+{
+  "resourceType": "Patient",
+  "id": "mixed",
+  "name": [
+    {
+      "use": "official",
+      "family": "Doe",
+      "given": ["Ann", null, "Marie"],
+      "_given": [null, {
+        "extension": [{
+          "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+          "valueCode": "unknown"
+        }]
+      }, null]
+    },
+    { "use": "official", "family": "Roe" }
+  ]
+}

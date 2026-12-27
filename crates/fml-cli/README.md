@@ -1,7 +1,7 @@
 # fml
 
 A command-line tool for the [FHIR Mapping Language](https://build.fhir.org/ig/HL7/mapping-language-ig/):
-check, format, compile, print and run FML maps. A single binary, no JVM.
+check, format, compile, print, run and test FML maps. A single binary, no JVM.
 
 ```sh
 cargo install fml-cli
@@ -17,6 +17,7 @@ fml fmt maps/                      # format in place
 fml fmt --check maps/              # list unformatted files, exit 1 (CI)
 fml compile map.fml -o map.json    # FML → StructureMap JSON (--fhir r4 for the R4 form)
 fml print map.json                 # StructureMap JSON (R4 or R5) → FML
+fml test tests/                    # run JSON fixtures and FHIRPath assertions
 fml run map.fml input.json         # run a map over a FHIR resource
 fml run Patient4to5.fml patient.json --maps R4toR5/ --maps codes/
                                    # with imported groups and ConceptMaps for translate()
@@ -42,6 +43,73 @@ What each command is built on:
 - `lsp`: the [fml-lsp](https://crates.io/crates/fml-lsp) language server over standard input and
   output, with the `--fhir` and `--package` options of `check`. It is the default `lsp` feature;
   `--no-default-features` builds without it.
+
+## Test mappings
+
+Run a checked-in set of synthetic examples locally or in CI.
+
+```sh
+fml test crates/fml-cli/examples/tests
+fml test crates/fml-cli/examples/tests/tests.json --format junit > report.xml
+```
+
+To test a filter with repeating fields, run the [official names example](examples/official-names/tests.json)
+from the repository root.
+
+```sh
+fml test crates/fml-cli/examples/official-names --fhir r4
+```
+
+The [map](examples/official-names/project.fml) copies each official HumanName as a
+whole. In the first case, a missing middle value in `given` has an extension in
+the matching slot of `_given`. The JSON comparison checks the exact positions,
+including null placeholders. FHIRPath checks that two values and the reason
+for the missing value remain readable. In the second case, a nickname and a
+name without a use both fail the filter, so `name.empty()` must be true.
+
+A directory selects its `tests.json`. Each test has a unique name, an FML or StructureMap
+JSON file, an input and one or both of the following checks.
+
+- `expected` points to an independently reviewed JSON result.
+- `assert` lists FHIRPath expressions evaluated on the actual target or Bundle. Each must
+  return exactly one boolean `true`. A missing field yielding an empty collection fails.
+  Use assertions alone to check selected fields when other values vary across runs.
+
+```json
+{
+  "maps": ["imports/"],
+  "tests": [
+    {
+      "name": "Patient identifier",
+      "map": "patient.fml",
+      "input": "patient.json",
+      "expected": "expected.json",
+      "assert": ["subject.reference = 'Patient/example'", "code.text.exists()"]
+    }
+  ]
+}
+```
+
+For several inputs using the same map, put the cases in one manifest and reuse
+the same `map` path. One `fml test` process loads that map once, shares the
+compiled map across cases and starts each transformation with fresh IDs.
+
+Paths in the manifest resolve beside the manifest. Omit `maps` when no additional
+StructureMaps or ConceptMaps are needed. Use `--fhir` and `--package` as for `run`,
+including for XML inputs. Test maps have no server access. Package specifications
+may still download definitions. FML-generated UUIDs count up from 1 for each case.
+Avoid time-dependent expressions in exact-output tests.
+
+By default the runner compares only the target. Set `"bundle": true` on a test to
+compare a collection Bundle including all produced resources. Object key order is
+ignored, array order matters and absent fields differ from null. The first difference
+is reported as a JSON Pointer. Check the expected output independently, since exact
+comparison alone cannot verify profile conformance.
+
+Tests run in manifest order and continue after case failures. Exit code 0 means all
+passed, 1 indicates failed cases, and 2 indicates a configuration or setup error.
+JUnit output goes to stdout. Use synthetic data as engine diagnostics on invalid
+inputs can contain resource values.
 
 ## Package downloads
 

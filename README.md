@@ -31,7 +31,7 @@ Every number below is checked by a test in this repository against public data, 
 | **Parses real maps** | All 1,659 public maps we test against parse without errors: the HL7 [cross-version maps](https://github.com/HL7/fhir-cross-version), the [R6 maps](https://github.com/brianpos/fhir-r6-maps), the Mapping Language IG examples and the [FHIR test cases](https://github.com/FHIR/fhir-test-cases). |
 | **Compiles like the reference** | On all 1,659, the StructureMap JSON is identical to what the HL7 reference compiler (org.hl7.fhir.core, the one the IG Publisher and the validator use) builds, apart from two documented places where we keep what the map says. |
 | **Runs like the reference** | Passes every JSON structure-mapping test of the FHIR test cases (12 of 12, R4B and R5). |
-| **Converts FHIR versions** | With the HL7 cross-version maps, converts 2,863 of the 2,881 R4 specification examples that have a map to R5. |
+| **Converts FHIR versions** | With the HL7 cross-version maps, converted 2,863 of 2,880 mapped R4 resources to R5 in a local corpus run. [60 had warnings](crates/fml-engine/README.md#check-translation-results). |
 | **Finds mistakes** | Its type checker found a typo in the FHIR test cases, a group in the R6 maps that uses a parameter it never declares, and a condition there that can never be true. |
 | **Round-trips** | FML → StructureMap → FML → StructureMap gives back the same StructureMap for every map, and the formatter never changes a map's meaning or loses a comment. |
 
@@ -57,6 +57,8 @@ Windows (x64) on the [releases page](https://github.com/octofhir/fml-rs/releases
 ```sh
 fml check maps/                    # syntax and type errors, rustc-style
 fml check --format json maps/      # the same, for editors and CI
+fml test crates/fml-cli/examples/tests     # compare with reviewed JSON fixtures
+fml test tests.json --format junit          # CI report on stdout
 fml fmt maps/                      # format in place
 fml fmt --check maps/              # list unformatted files, exit 1 (CI)
 fml compile map.fml -o map.json    # FML → StructureMap (--fhir r4 for the R4 form)
@@ -76,6 +78,10 @@ fml xml read document.xml --package hl7.cda.uv.core@2.0.3-sd
                                    # the JSON a map sees; what it cannot read, on stderr
 fml lsp --fhir r4                  # language server for editors, over stdio
 ```
+
+[Mapping tests](crates/fml-cli/README.md) can compare a complete JSON result or
+check individual fields with FHIRPath. The [example manifest](crates/fml-cli/examples/tests/tests.json)
+does both. A missing reference fails the test even when the transform completes.
 
 ## The crates
 
@@ -155,7 +161,12 @@ on npm carries them to JavaScript, together with the validator, FHIRPath, SQL on
 
 ## Testing
 
+The [NDH and OMOP checks](scripts/real-maps/README.md) download pinned maps and
+profiles, verify their hashes and run synthetic fixtures. Use `--cache-dir`
+to keep the verified files for subsequent `--offline` runs.
+
 ```sh
+cargo run -p fml-engine --release --example batch -- 10000  # shared host evaluator
 cargo test                                         # unit and snapshot tests
 scripts/fetch-corpus.sh                            # the public maps and FHIR test cases
 cargo test --test corpus -- --nocapture            # parse, format, round-trip, type-check

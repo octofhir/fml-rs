@@ -20,6 +20,10 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Verify R4 name filtering and primitive extensions
+        run: cargo run --locked -p fml-cli -- test crates/fml-cli/examples/official-names --fhir r4
+      - name: Test pinned map cache without network access
+        run: python3 -B scripts/real-maps/test_check.py
       - name: Verify reused maps with embedded FHIRPath and variables
         run: cargo run --locked -p fml-engine --features fhirpath --example batch -- 20 vars
       - name: Verify local ConceptMap success, errors and omissions
