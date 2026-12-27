@@ -322,6 +322,13 @@ impl GroupRef {
     }
 }
 
+/// A source alias shadows outer bindings only while inspecting this item.
+#[derive(Clone, Copy)]
+struct ExpressionFocus<'a> {
+    node: NodeId,
+    alias: Option<&'a str>,
+}
+
 struct ExpressionInputs<'a> {
     bound: std::borrow::Cow<'a, str>,
     focus: Option<Item>,
@@ -1259,33 +1266,30 @@ impl<'a, X: Expressions> Engine<'a, X> {
         {
             items = self.evaluate(run, group, default, None, vars).await?;
         }
-        let with_item = |item: NodeId| {
-            let Some(variable) = &source.variable else {
-                return vars.clone();
-            };
-            let mut bound = Vars {
-                entries: Vec::with_capacity(vars.entries.len() + 1),
-            };
-            bound.entries.extend_from_slice(&vars.entries);
-            bound.add(Mode::Input, variable, item);
-            bound
+        let focus = |node| {
+            Some(ExpressionFocus {
+                node,
+                alias: source.variable.as_deref(),
+            })
         };
         if let Some(condition) = &source.condition {
-            let mut kept = Vec::with_capacity(items.len());
-            for item in items {
+            let mut kept = 0;
+            for index in 0..items.len() {
+                let item = items[index];
                 if self
-                    .evaluate_boolean(run, group, condition, Some(item), &with_item(item))
+                    .evaluate_boolean(run, group, condition, focus(item), vars)
                     .await?
                 {
-                    kept.push(item);
+                    items[kept] = item;
+                    kept += 1;
                 }
             }
-            items = kept;
+            items.truncate(kept);
         }
         if let Some(check) = &source.check {
             for &item in &items {
                 if !self
-                    .evaluate_boolean(run, group, check, Some(item), &with_item(item))
+                    .evaluate_boolean(run, group, check, focus(item), vars)
                     .await?
                 {
                     return Err(Error::in_rule(rule, format!("check `{check}` failed")));
@@ -1295,9 +1299,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
         if let Some(log) = &source.log_message {
             let mut messages = Vec::new();
             for &item in &items {
-                let values = self
-                    .evaluate(run, group, log, Some(item), &with_item(item))
-                    .await?;
+                let values = self.evaluate(run, group, log, focus(item), vars).await?;
                 messages.extend(values.into_iter().filter_map(|v| run.tree.text(v)));
             }
             if !messages.is_empty() {
@@ -1322,7 +1324,18 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
             _ => {}
         }
-        bindings.extend(items.into_iter().map(with_item));
+        // Allocate the name only if at least one binding survives filtering.
+        let mut alias: Option<Arc<str>> = None;
+        bindings.extend(items.into_iter().map(|item| {
+            let Some(variable) = &source.variable else {
+                return vars.clone();
+            };
+            let name = alias.get_or_insert_with(|| Arc::from(variable.as_str()));
+            let mut entries = Vec::with_capacity(vars.entries.len() + 1);
+            entries.extend_from_slice(&vars.entries);
+            entries.push((Mode::Input, name.clone(), item));
+            Vars { entries }
+        }));
         Ok(())
     }
 
@@ -1448,7 +1461,10 @@ impl<'a, X: Expressions> Engine<'a, X> {
             _ => return Err(Error::in_rule(rule, "evaluate needs an expression")),
         };
         let focus = match parameters.as_slice() {
-            [context, _] => Some(self.parameter_node(run, group, context, vars).await?),
+            [context, _] => Some(ExpressionFocus {
+                node: self.parameter_node(run, group, context, vars).await?,
+                alias: None,
+            }),
             _ => None,
         };
         self.evaluate(run, group, expression, focus, vars).await
@@ -2099,7 +2115,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
         run: &mut Run,
         group: &GroupRef,
         expression: &'e str,
-        focus: Option<NodeId>,
+        focus: Option<ExpressionFocus<'_>>,
         vars: &Vars,
     ) -> Result<ExpressionInputs<'e>> {
         // Only the variables the expression names: serializing every variable in scope for
@@ -2109,7 +2125,8 @@ impl<'a, X: Expressions> Engine<'a, X> {
         // shadowing, without building a second set of owned strings for every candidate.
         let mut variables = Vec::new();
         for name in &plan.names {
-            if let Some(node) = vars.value(name) {
+            let local = focus.filter(|f| f.alias == Some(name.as_str()));
+            if let Some(node) = local.map(|f| f.node).or_else(|| vars.value(name)) {
                 variables.push((name.clone(), self.item(run, node)));
             }
         }
@@ -2126,7 +2143,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
             }
         }
         let bound = plan.bind(expression, |name| variables.iter().any(|(n, _)| n == name));
-        let focus = focus.map(|node| self.item(run, node));
+        let focus = focus.map(|f| self.item(run, f.node));
         Ok(ExpressionInputs {
             bound,
             focus,
@@ -2139,7 +2156,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
         run: &mut Run,
         group: &GroupRef,
         expression: &str,
-        focus: Option<NodeId>,
+        focus: Option<ExpressionFocus<'_>>,
         vars: &Vars,
     ) -> Result<Vec<NodeId>> {
         let ExpressionInputs {
@@ -2177,7 +2194,7 @@ impl<'a, X: Expressions> Engine<'a, X> {
         run: &mut Run,
         group: &GroupRef,
         expression: &str,
-        focus: Option<NodeId>,
+        focus: Option<ExpressionFocus<'_>>,
         vars: &Vars,
     ) -> Result<bool> {
         let ExpressionInputs {

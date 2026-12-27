@@ -400,3 +400,36 @@ group Helper(source src : Patient, target tgt : Patient) {
         json!([{ "family": "value", "text": "value" }, { "given": ["value"] }, { "given": ["value"] }])
     );
 }
+
+#[tokio::test]
+async fn filters_keep_order_and_bind_each_alias_for_check_and_log() {
+    let body = r#"group Main(source src : Patient, target tgt : Patient) {
+  src.name as n where (n.use = 'official') check (%n.family.exists() and src.id = 'p1') log (n.family) -> tgt.name = n "filtered";
+  src.id as id -> tgt.id = id "copyId";
+}
+"#;
+    let compiled = fml_model::compile(&format!("{HEADER}\n{body}"));
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let definitions = CoreDefinitions::new(Release::R5);
+    let expressions = FhirPathExpressions::new(Release::R5).await.unwrap();
+    let engine = Engine::new(&definitions, expressions);
+    let source = json!({"resourceType":"Patient","id":"p1","name":[
+        {"use":"nickname"}, {"use":"official","family":"First"},
+        {"use":"old"}, {"use":"official","family":"Last"}
+    ]});
+    let result = engine.transform(&compiled.map, &source).await.unwrap();
+    assert_eq!(result.log, ["First,Last"]);
+    assert_eq!(
+        result.target,
+        json!({"resourceType":"Patient","id":"p1","name":[
+            source["name"][1], source["name"][3]
+        ]})
+    );
+    let missing = json!({"resourceType":"Patient","id":"p1","name":[{"use":"official"}]});
+    let error = engine
+        .transform(&compiled.map, &missing)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("check"), "{error}");
+}
